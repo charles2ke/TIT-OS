@@ -73,7 +73,11 @@ jobs:
           import pathlib, zipfile
           (wheel,) = pathlib.Path("dist").glob("titoos-*.whl")
           names = set(zipfile.ZipFile(wheel).namelist())
-          missing = {"titoos/py.typed", "titoos/gui/static/index.html"} - names
+          missing = {
+              "titoos/py.typed",
+              "titoos/gui/static/index.html",
+              "titoos/gui/static/replay.js",
+          } - names
           assert not missing, f"{wheel.name} lacks {sorted(missing)}"
           print(f"{wheel.name}: {len(names)} files")
           EOF

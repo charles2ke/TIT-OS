@@ -48,4 +48,4 @@ markers = [
 
 [tool.setuptools.package-data]
 "titoos" = ["py.typed"]
-"titoos.gui" = ["static/*.html"]
+"titoos.gui" = ["static/*.html", "static/*.js"]

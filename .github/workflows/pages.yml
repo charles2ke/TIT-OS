@@ -1,0 +1,79 @@
+# Publishes the demo dashboard to GitHub Pages. `python -m titoos.gui --export`
+# records the demo kernel that `python -m titoos.gui` serves and writes a page
+# that replays it with no server behind it. Pull requests build the page;
+# pushes to main also deploy it, which needs Settings > Pages > Build and
+# deployment > Source set to "GitHub Actions".
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs for one ref go one at a time, and a pull request never holds up or
+# cancels a deploy. A new push to a pull request cancels its older build.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Record the demo
+        run: python -m titoos.gui --export _site
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site/
+
+  deploy:
+    name: Deploy
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # While Pages deploys from a branch, its own build would replace this
+      # deployment, so stop here until the source is GitHub Actions.
+      - name: Check that Pages deploys from GitHub Actions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if build_type="$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .build_type)" &&
+            [ "$build_type" != workflow ]; then
+            echo "::error title=GitHub Pages::Pages does not deploy from GitHub Actions here (build type: $build_type). Set Settings > Pages > Build and deployment > Source to GitHub Actions, then re-run this job."
+            exit 1
+          fi
+      - name: Check that this is the current main commit
+        id: freshness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main_sha="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)"
+          if [ "$main_sha" = "$GITHUB_SHA" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping stale commit $GITHUB_SHA; main is at $main_sha."
+          fi
+      - id: deployment
+        if: steps.freshness.outputs.current == 'true'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

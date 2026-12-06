@@ -26,7 +26,8 @@ things a multi-agent system otherwise has to reinvent:
 - **GPU agents.** A CUDA backend gives each agent a device and makes the tick
   barrier wait for the GPU, using PyTorch or CuPy when one is installed.
 - **A dashboard.** A browser GUI to watch agents, mailboxes and ticks, and to
-  step, run and message the kernel by hand.
+  step, run and message the kernel by hand. [Try a recording of
+  it](https://charles2ke.github.io/TIT-OS/) in your browser.
 - **Production controls.** A per-agent access policy over integrations, a
   hash-chained audit trail, Prometheus metrics, signed snapshots, and dashboard
   sign-in with roles, TLS and health probes.
@@ -1039,6 +1040,14 @@ collector, with an access policy and metrics):
 python -m titoos.gui            # http://127.0.0.1:8765/ ; --host/--port to change
 ```
 
+A recording of this demo runs in the browser, with nothing to install, at
+<https://charles2ke.github.io/TIT-OS/>: Step and Run play its ticks back, but
+it cannot take messages. `python -m titoos.gui --export DIR` writes that page
+to `DIR/index.html` (the dashboard, the recording, and a script that answers
+the page's API calls from it), and `.github/workflows/pages.yml` publishes it
+on every push to `main` once the repository's Pages source (Settings → Pages →
+Build and deployment) is GitHub Actions.
+
 Or attach it to your own kernel:
 
 ```python
@@ -1230,7 +1239,7 @@ deployment, restarts and secrets. A checklist for running one as a service:
 | `titoos/metrics.py` | `Metrics`: Prometheus counters, histograms and gauges. |
 | `titoos/integrations/` | HTTP, filesystem, shell, clock, MCP and A2A drivers, and the JSON-RPC plumbing MCP and A2A share. |
 | `titoos/platforms/` | `PlatformAdapter`, the platform registry and `A2AAdapter`. |
-| `titoos/gui/` | `KernelGUI`: the browser dashboard, its JSON API, and sign-in (`auth.py`). |
+| `titoos/gui/` | `KernelGUI`: the browser dashboard, its JSON API, and sign-in (`auth.py`); the demo and its recorded replay (`__main__.py`, `static/replay.js`). |
 | `tests/` | Pytest suite, one module per area. |
 
 ## Tests

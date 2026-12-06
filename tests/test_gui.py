@@ -7,14 +7,22 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
+from importlib import resources
 
 import pytest
 
-from titoos import Agent, AuditLog, Kernel, Metrics
+from titoos import Agent, AuditLog, Kernel, Metrics, __version__
 from titoos.audit import AuditSink
 from titoos.gui import ApiToken, GUIError, KernelGUI, Role
 from titoos.gui import server as gui_server
-from titoos.gui.__main__ import TOKEN_VARIABLES, demo_kernel, tokens_from_environment
+from titoos.gui.__main__ import (
+    REPLAY_CSP,
+    TOKEN_VARIABLES,
+    demo_kernel,
+    record_demo,
+    replay_page,
+    tokens_from_environment,
+)
 from titoos.gui.__main__ import main as gui_main
 
 
@@ -226,6 +234,55 @@ def test_demo_kernel_runs_to_quiescence_with_a_restart():
     restarts = {a["name"]: a["restarts"] for a in state["agents"]}
     assert restarts["worker-2"] == 1
     assert len(gui.kernel.get("collector").results) == 3
+
+
+def test_recording_holds_what_a_live_run_reports():
+    recording = record_demo()
+    states, reports = recording["states"], recording["reports"]
+    assert (recording["version"], recording["max_run_ticks"]) == (
+        __version__, gui_server.MAX_RUN_TICKS
+    )
+    assert [s["tick"] for s in states] == list(range(len(reports) + 1))
+    assert [s["quiescent"] for s in states] == [False] * len(reports) + [True]
+    assert any(r["restarted"] == ["worker-2"] for r in reports)
+    with KernelGUI(demo_kernel()) as gui:
+        live = gui.run(gui_server.MAX_RUN_TICKS)
+    assert live == {"reports": reports, "stop_reason": recording["stop_reason"]}
+    assert recording["stop_reason"] == "quiescent"
+
+
+def test_recording_refuses_a_kernel_still_busy():
+    with pytest.raises(RuntimeError, match="still busy after 2 ticks"):
+        record_demo(max_ticks=2)
+
+
+def test_replay_page_embeds_the_recording_inertly():
+    recording = {
+        "version": "0", "max_run_ticks": 1, "stop_reason": "quiescent", "reports": [],
+        "states": [{"tick": 0, "payload": "</script><script>alert(1)</script><!-- &amp;"}],
+    }
+    head, data, shim, app = replay_page(recording).split("<script")
+    assert (
+        f'<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="{REPLAY_CSP}">'
+        in head
+    )
+    assert "connect-src 'none'" in REPLAY_CSP
+    attributes, _, data = data.partition(">")
+    assert attributes == ' type="application/json" id="titoos-recording"'
+    data = data.removesuffix("</script>\n")
+    assert "<" not in data and json.loads(data) == recording
+    replay_js = resources.files("titoos.gui").joinpath("static/replay.js").read_text("utf-8")
+    assert replay_js in shim
+    assert "fetch(" in app  # the dashboard's own script runs after the shim
+
+
+def test_replay_page_needs_its_anchors_once_whatever_the_line_endings(monkeypatch):
+    page = gui_server._page()
+    monkeypatch.setattr("titoos.gui.__main__._page", lambda: page.replace(b"\n", b"\r\n"))
+    assert '<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy"' in replay_page({})
+    monkeypatch.setattr("titoos.gui.__main__._page", lambda: page + b"<script></script>")
+    with pytest.raises(ValueError, match="exactly once"):
+        replay_page({})
 
 
 def test_probes_answer_any_host_but_keep_details_local(gui):
@@ -479,3 +536,11 @@ def test_cli_reads_tokens_from_the_environment():
         {"TITOOS_GUI_VIEWER_TOKEN": VIEWER_TOKEN, "TITOOS_GUI_OPERATOR_TOKEN": ""}
     )
     assert [(t.name, t.role) for t in tokens] == [("viewer", Role.VIEWER)]
+
+
+def test_cli_exports_a_replay_of_the_demo(tmp_path, capsys):
+    gui_main(["--export", str(tmp_path / "site")])
+    page = tmp_path / "site" / "index.html"
+    assert capsys.readouterr().out == f"Wrote {page}\n"
+    data = page.read_text("utf-8").split('id="titoos-recording">')[1].split("</script>")[0]
+    assert json.loads(data)["stop_reason"] == "quiescent"
