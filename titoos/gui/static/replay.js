@@ -26,9 +26,13 @@
   }
 
   // Checks max_ticks as the server does, and stops where Kernel.run would.
+  // JSON writes integers from 1e21 up with an exponent, which Python reads as
+  // a float, so the server calls those not integers too.
   function run(body) {
     const max = body.max_ticks === undefined ? 100 : body.max_ticks;
-    if (!Number.isInteger(max)) return reply(400, { error: "max_ticks must be an integer" });
+    if (!Number.isInteger(max) || Math.abs(max) >= 1e21) {
+      return reply(400, { error: "max_ticks must be an integer" });
+    }
     if (max < 0 || max > recording.max_run_ticks) {
       return reply(400, { error: `max_ticks must be between 0 and ${recording.max_run_ticks}` });
     }

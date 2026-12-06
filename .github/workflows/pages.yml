@@ -14,6 +14,13 @@ on:
 permissions:
   contents: read
 
+# Runs for one ref go one at a time in the order they were created, so main
+# deploys its newest push last, and a pull request never holds up or cancels a
+# deploy. A new push to a pull request cancels the build of the one before it.
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     name: Build
@@ -41,10 +48,6 @@ jobs:
     permissions:
       pages: write
       id-token: write
-    # Only deploys share this group, so a pull request never cancels one.
-    concurrency:
-      group: pages
-      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
