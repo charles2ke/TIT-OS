@@ -43,6 +43,9 @@ version is 0, a minor release may break compatibility, and says so here.
   (HTTPS with TLS 1.2 or later, whatever Python's own default),
   `--audit-log` (keyed by `TITOOS_AUDIT_KEY`), `--allowed-host`, `--insecure`,
   and a clean stop on `SIGTERM`.
+- `python -m titoos.gui --export DIR` writes a page that replays the demo
+  kernel without a server, and a Pages workflow publishes it to
+  <https://charles2ke.github.io/TIT-OS/>.
 - A `py.typed` marker, project URLs and classifiers, this changelog,
   `SECURITY.md`, and CI.
 

@@ -5,25 +5,32 @@ users of the machine could read them::
 
     export TITOOS_GUI_OPERATOR_TOKEN="$(python -m titoos.gui --generate-token)"
     python -m titoos.gui --host 0.0.0.0 --certfile cert.pem --keyfile key.pem
+
+``--export DIR`` instead writes a page that replays the demo without a server,
+as the project's GitHub Pages site does.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import ssl
 import threading
-from typing import Mapping, Sequence
+from importlib import resources
+from pathlib import Path
+from typing import Any, Mapping, Sequence
 
+from .. import __version__
 from ..agent import Agent, Context, RestartPolicy
 from ..audit import AuditLog, JsonLinesAuditSink
 from ..integrations import ClockIntegration
-from ..kernel import Kernel
+from ..kernel import Kernel, StopReason
 from ..metrics import Metrics
 from ..policy import AccessPolicy
 from .auth import ApiToken, Role, generate_token
-from .server import KernelGUI, _is_loopback
+from .server import ANONYMOUS, MAX_RUN_TICKS, KernelGUI, _is_loopback, _page
 
 #: Environment variables holding sign-in tokens, and the role each grants.
 TOKEN_VARIABLES = {
@@ -32,6 +39,11 @@ TOKEN_VARIABLES = {
 }
 #: Environment variable holding the key that HMAC-chains ``--audit-log``.
 AUDIT_KEY_VARIABLE = "TITOOS_AUDIT_KEY"
+#: What the page ``--export`` writes may load and connect to: nothing beyond itself.
+REPLAY_CSP = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "connect-src 'none'; base-uri 'none'; form-action 'none'"
+)
 
 
 class Dispatcher(Agent):
@@ -114,6 +126,83 @@ def tokens_from_environment(environ: Mapping[str, str] | None = None) -> list[Ap
     ]
 
 
+def record_demo(max_ticks: int = 100) -> dict[str, Any]:
+    """Run :func:`demo_kernel` until it stops, keeping what the dashboard saw.
+
+    ``states`` holds what ``GET /api/state`` answered before the first tick
+    and after each one, ``reports`` what ``POST /api/step`` answered for each
+    tick, and ``stop_reason`` why :meth:`Kernel.run` would stop where the
+    recording ends. Raises :class:`RuntimeError` if the kernel is still busy
+    after ``max_ticks`` ticks.
+    """
+    kernel = demo_kernel(audit=AuditLog(), metrics=Metrics())
+    try:
+        with KernelGUI(kernel) as gui:
+            states = [gui.state()]
+            reports: list[dict[str, Any]] = []
+            while True:
+                if not any(agent.is_alive for agent in kernel.agents):
+                    reason = StopReason.FINISHED
+                    break
+                if kernel.is_quiescent():
+                    reason = StopReason.QUIESCENT
+                    break
+                if len(reports) == max_ticks:
+                    raise RuntimeError(f"the demo kernel is still busy after {max_ticks} ticks")
+                reports.append(gui.step(actor=ANONYMOUS))
+                states.append(gui.state())
+    finally:
+        kernel.shutdown()
+    return {
+        "version": __version__,
+        "max_run_ticks": MAX_RUN_TICKS,
+        "stop_reason": reason.value,
+        "states": states,
+        "reports": reports,
+    }
+
+
+def _insert(page: str, anchor: str, text: str, *, before: bool = False) -> str:
+    head, found, tail = page.partition(anchor)
+    if not found or anchor in tail:
+        raise ValueError(f"the dashboard page must contain {anchor!r} exactly once")
+    return head + (text + anchor if before else anchor + text) + tail
+
+
+def replay_page(recording: Mapping[str, Any]) -> str:
+    """The dashboard page, playing back ``recording`` from :func:`record_demo`.
+
+    It needs no server: a script in the page answers the dashboard's API calls
+    from the recording, and its Content-Security-Policy lets it connect nowhere.
+    """
+    data = json.dumps(recording, allow_nan=False)
+    # Inside <script>, "</script>" or "<!--" in a string would end the element.
+    data = data.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+    shim = resources.files(__package__).joinpath("static/replay.js").read_text(encoding="utf-8")
+    page = _page().decode("utf-8")
+    page = _insert(
+        page,
+        '<meta charset="utf-8">',
+        f'\n<meta http-equiv="Content-Security-Policy" content="{REPLAY_CSP}">',
+    )
+    return _insert(
+        page,
+        "<script>",
+        f'<script type="application/json" id="titoos-recording">{data}</script>\n'
+        f"<script>\n{shim}</script>\n",
+        before=True,
+    )
+
+
+def export_demo(directory: str | os.PathLike[str]) -> Path:
+    """Write the replay of :func:`record_demo` to ``directory/index.html``."""
+    page = replay_page(record_demo())
+    target = Path(directory) / "index.html"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(page, encoding="utf-8")
+    return target
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="python -m titoos.gui",
@@ -142,9 +231,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--generate-token", action="store_true", help="print a new random token and exit"
     )
+    parser.add_argument(
+        "--export", metavar="DIR",
+        help="write DIR/index.html, a page that replays the demo without a server, and exit",
+    )
     args = parser.parse_args(argv)
     if args.generate_token:
         print(generate_token())
+        return
+    if args.export is not None:
+        print(f"Wrote {export_demo(args.export)}")
         return
     if args.keyfile and not args.certfile:
         parser.error("--keyfile needs --certfile")
