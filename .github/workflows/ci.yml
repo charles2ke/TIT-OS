@@ -52,6 +52,24 @@ jobs:
       - name: Test
         run: python -m pytest -q -W error::DeprecationWarning
 
+  quality:
+    name: Lint and dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - name: Install quality tools
+        run: python -m pip install -e ".[test,lint,security,build]"
+      - name: Lint
+        run: ruff check titoos tests
+      - name: Audit dependencies
+        run: pip-audit --skip-editable
+
   build:
     name: Build
     runs-on: ubuntu-latest
@@ -63,10 +81,36 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+      - name: Pin build timestamp
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
       - name: Build the sdist and wheel
         run: |
-          python -m pip install build
-          python -m build
+          python -m pip install ".[build]"
+          python -m build --outdir "$RUNNER_TEMP/dist-first"
+          python -m build --outdir "$RUNNER_TEMP/dist-second"
+          python - "$RUNNER_TEMP/dist-first" "$RUNNER_TEMP/dist-second" <<'EOF'
+          import hashlib
+          import pathlib
+          import sys
+
+          first = pathlib.Path(sys.argv[1])
+          second = pathlib.Path(sys.argv[2])
+          hashes = lambda directory: {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in directory.iterdir()
+          }
+          first_hashes = hashes(first)
+          second_hashes = hashes(second)
+          assert first_hashes.keys() == second_hashes.keys(), "build outputs differ"
+          wheels = [name for name in first_hashes if name.endswith(".whl")]
+          assert wheels, "wheel was not built"
+          assert all(first_hashes[name] == second_hashes[name] for name in wheels), (
+              "wheel artifacts are not reproducible"
+          )
+          pathlib.Path("dist").mkdir()
+          for artifact in first.iterdir():
+              artifact.replace(pathlib.Path("dist") / artifact.name)
+          EOF
       - name: Check the wheel ships its data files
         run: |
           python - <<'EOF'

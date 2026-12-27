@@ -9,6 +9,9 @@ version is 0, a minor release may break compatibility, and says so here.
 
 ### Added
 
+- CI checks lint and Python dependency advisories, verifies reproducible wheel
+  builds, and Dependabot updates Python dependencies.
+- Contributor setup and release guidance in `CONTRIBUTING.md`.
 - Real-GPU tests for `CudaBackend` carry a `gpu` pytest marker, cover every
   visible device with threaded ticks, and print the GPU, driver and library
   versions. Setting `TITOOS_REQUIRE_GPU=torch` (or `cupy`) turns their skip
