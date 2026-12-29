@@ -65,17 +65,17 @@ class OpenAIAgentsAdapter(PlatformAdapter):
         )
 
     def _done(self, result: Any, turn: PlatformTurn) -> Any:
+        if self.remember and not result.interruptions:
+            self._history[turn.agent] = result.to_input_list()
+        return result
+
+    def from_platform(self, result: Any, turn: PlatformTurn) -> Sequence[Outbound]:
         if result.interruptions:
             raise self._fail(
                 f"agent {self.name!r} stopped for a tool approval, which this adapter "
                 "cannot resume; use ctx.request_approval() in a kernel agent instead",
                 "invoke",
             )
-        if self.remember:
-            self._history[turn.agent] = result.to_input_list()
-        return result
-
-    def from_platform(self, result: Any, turn: PlatformTurn) -> Sequence[Outbound]:
         output = result.final_output
         if output is None:
             return ()

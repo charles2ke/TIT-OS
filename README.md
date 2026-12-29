@@ -691,7 +691,7 @@ kernel.run()
   checkpoint that fails verification raises `SnapshotIntegrityError`; an older
   one is never used in its place.
 - A new `Kernel(checkpoint=...)` refuses a store that already has checkpoints
-  with `CheckpointError`, rather than overwrite another run. Give each kernel
+  with `CheckpointError` at construction, before agents run. Give each kernel
   its own store.
 - For another database, such as Postgres or Redis, subclass `CheckpointStore`:
   `save(tick, data)`, `load(tick)` and `ticks()`. TitoOS ships only the file

@@ -164,11 +164,18 @@ def test_signing_is_enforced_and_never_falls_back(new_store, key):
 def test_a_fresh_kernel_does_not_overwrite_what_is_there(new_store):
     store = new_store()
     resume(store).run(3)
-    kernel = Kernel(checkpoint=Checkpointer(store))
-    kernel.register(Counter("a"))
     with pytest.raises(CheckpointError, match="Kernel.resume"):
-        kernel.run(1)
+        Kernel(checkpoint=Checkpointer(store, every=10))
     assert store.ticks() == (1, 2, 3)
+
+
+def test_a_fresh_kernel_refuses_an_unreadable_store():
+    class Broken(CheckpointStore):
+        def ticks(self):
+            raise OSError("store unavailable")
+
+    with pytest.raises(CheckpointError, match="store unavailable"):
+        Kernel(checkpoint=Checkpointer(Broken()))
 
 
 def test_a_failed_save_is_an_error_and_the_tick_still_counts():

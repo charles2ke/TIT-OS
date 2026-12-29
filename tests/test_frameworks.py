@@ -204,7 +204,34 @@ def test_openai_agents_tool_approval_is_an_error_not_silence():
         interruptions = [object()]
 
     with pytest.raises(PlatformError, match="request_approval"):
-        adapter._done(Result(), None)
+        adapter.from_platform(adapter._done(Result(), None), None)
+
+
+def test_openai_interrupted_run_records_usage_without_saving_history(monkeypatch):
+    from types import SimpleNamespace
+
+    from titoos.platforms.openai_agents import OpenAIAgentsAdapter
+
+    result = SimpleNamespace(
+        interruptions=[object()],
+        context_wrapper=SimpleNamespace(
+            usage=SimpleNamespace(requests=1, input_tokens=3, output_tokens=2)
+        ),
+        last_agent=SimpleNamespace(model="fake-model"),
+    )
+    runner = SimpleNamespace(run_sync=lambda *args, **kwargs: result)
+    monkeypatch.setattr(
+        "titoos.platforms.openai_agents.require",
+        lambda *args, **kwargs: SimpleNamespace(Runner=runner),
+    )
+    adapter = OpenAIAgentsAdapter(object())
+    adapter._history["assistant"] = ["previous"]
+    kernel = Kernel()
+    kernel.register(adapter.agent("assistant", seed="start"))
+    assert kernel.step().failed == ("assistant",)
+    assert isinstance(kernel.errors[0][1], PlatformError)
+    assert kernel.usage["assistant"]["fake-model"] == Usage(1, 3, 2)
+    assert adapter.save_state() == {"history": {"assistant": ["previous"]}}
 
 
 # --- CrewAI ----------------------------------------------------------------

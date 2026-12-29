@@ -253,6 +253,18 @@ class Checkpointer:
             self._last = tick
             self._store_checked = False
 
+    def _check_fresh(self) -> None:
+        with self._lock:
+            try:
+                newest = max(self.store.ticks(), default=None)
+            except Exception as exc:
+                raise CheckpointError(f"could not check the checkpoint store: {exc}") from exc
+            if newest is not None:
+                raise CheckpointError(
+                    f"the store already holds a checkpoint of tick {newest}, which this "
+                    "kernel did not resume from; use Kernel.resume(), or an empty store"
+                )
+
     def _after_tick(self, kernel: "Kernel") -> None:
         if kernel.tick % self.every == 0:
             self.save(kernel)

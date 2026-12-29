@@ -134,6 +134,8 @@ class Kernel:
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1")
+        if checkpoint is not None:
+            checkpoint._check_fresh()
         if backend is None:
             backend = SerialBackend() if max_workers == 1 else ThreadBackend(max_workers)
         self.bus = MessageBus()
@@ -1189,6 +1191,7 @@ class Kernel:
         """
         snapshot = checkpointer.load()
         if snapshot is None:
+            checkpointer._check_fresh()
             kernel = cls(max_workers=max_workers, backend=backend)
             if policy is not None:
                 kernel.policy = policy
