@@ -14,8 +14,9 @@ same step again with the same mail. This time the call returns the decision::
 
 from __future__ import annotations
 
+import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
 PENDING = "pending"
@@ -55,13 +56,17 @@ class Approval:
     def __bool__(self) -> bool:
         return self.granted
 
+    def _copy(self) -> "Approval":
+        """A copy whose ``details`` share nothing with this one's."""
+        return replace(self, details=copy.deepcopy(dict(self.details)))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "agent": self.agent,
             "key": self.key,
             "summary": self.summary,
-            "details": dict(self.details),
+            "details": copy.deepcopy(dict(self.details)),
             "tick": self.tick,
             "status": self.status,
             "approver": self.approver,
@@ -78,7 +83,7 @@ class Approval:
             agent=data["agent"],
             key=data["key"],
             summary=data.get("summary", ""),
-            details=data.get("details") or {},
+            details=copy.deepcopy(data.get("details") or {}),
             tick=data.get("tick", 0),
             status=data["status"],
             approver=data.get("approver"),

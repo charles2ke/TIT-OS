@@ -224,6 +224,10 @@ class Kernel:
     @property
     def approvals(self) -> tuple[Approval, ...]:
         """The approvals agents are waiting for, in registration order of the agents."""
+        return tuple([approval._copy() for approval in self._pending_approvals()])
+
+    def _pending_approvals(self) -> tuple[Approval, ...]:
+        """The stored pending requests; callers outside the kernel get copies."""
         with self._lock:
             return tuple(
                 [
@@ -450,7 +454,7 @@ class Kernel:
             raise TypeError("reason must be a string")
         with self._decision_lock:
             with self._lock:
-                for approval in self.approvals:
+                for approval in self._pending_approvals():
                     if approval.id == approval_id:
                         break
                 else:
@@ -479,7 +483,7 @@ class Kernel:
                     raise KeyError(f"no approval {approval_id!r} is pending")
                 held[-1] = decided
                 agent.state = AgentState.READY
-        return decided
+        return decided._copy()
 
     def _request_approval(self, request: Approval) -> Approval:
         """The decision made on ``request``, or end the step to wait for one."""
@@ -490,7 +494,7 @@ class Kernel:
                     request.summary,
                     request.details,
                 ):
-                    return held
+                    return held._copy()
         raise _ApprovalPause(request)
 
     def _publish_requests(
@@ -647,7 +651,7 @@ class Kernel:
         """The agents waiting for an approval."""
         if not self._approvals:
             return frozenset()
-        return frozenset([approval.agent for approval in self.approvals])
+        return frozenset([approval.agent for approval in self._pending_approvals()])
 
     def _context(self, agent: Agent, tick: int, inbox: list[Message]) -> Context:
         ctx = Context(kernel=self, agent=agent, tick=tick, inbox=inbox)
@@ -793,7 +797,7 @@ class Kernel:
         """Await a step on the event loop, giving up after ``timeout`` seconds."""
         previous = agent._abandoned
         if isinstance(previous, threading.Thread):
-            await asyncio.to_thread(previous.join, timeout)
+            await _in_own_thread(previous.join, timeout)
             if previous.is_alive():
                 raise StepTimeout(_still_running(agent, timeout))
             agent._abandoned = None
@@ -809,7 +813,7 @@ class Kernel:
             ctx._guard = _StepGuard(_timed_out(agent, timeout))
             result = agent.step(ctx)
         else:
-            result = await asyncio.to_thread(self._step_limited, agent, ctx, timeout)
+            result = await _in_own_thread(self._step_limited, agent, ctx, timeout)
         if not inspect.isawaitable(result):
             return
         task = asyncio.ensure_future(result)
@@ -1174,7 +1178,11 @@ class Kernel:
                 agents=records,
                 mailboxes=mailboxes,
                 approvals=tuple(
-                    [a for name in self._agents for a in self._approvals.get(name, ())]
+                    [
+                        a._copy()
+                        for name in self._agents
+                        for a in self._approvals.get(name, ())
+                    ]
                 ),
                 usage=self.usage,
             )
@@ -1255,7 +1263,7 @@ class Kernel:
         for approval in snapshot.approvals:
             if approval.agent not in kernel._agents:
                 raise ValueError(f"approval {approval.id!r} is for an unknown agent")
-            kernel._approvals.setdefault(approval.agent, []).append(approval)
+            kernel._approvals.setdefault(approval.agent, []).append(approval._copy())
         kernel._usage = {agent: dict(models) for agent, models in snapshot.usage.items()}
         # Bound last: a registry tied to a kernel that failed to restore could
         # never be given to another one.
@@ -1441,6 +1449,38 @@ _KERNEL_STEP = Kernel.step
 
 def _timed_out(agent: Agent, timeout: float) -> str:
     return f"agent {agent.name!r} exceeded its step_timeout of {timeout:g} s"
+
+
+async def _in_own_thread(fn: Callable[..., Any], *args: Any) -> Any:
+    """Like :func:`asyncio.to_thread`, but never waits for a free worker.
+
+    The loop's default executor is shared with agents' own code, which can
+    leave all its workers blocked; a step's deadline must not depend on it.
+    """
+    loop = asyncio.get_running_loop()
+    future: asyncio.Future[tuple[Any, BaseException | None]] = loop.create_future()
+    context = contextvars.copy_context()
+
+    def deliver(outcome: tuple[Any, BaseException | None]) -> None:
+        if not future.done():
+            future.set_result(outcome)
+
+    def target() -> None:
+        try:
+            outcome = (context.run(fn, *args), None)
+        except BaseException as exc:  # noqa: BLE001 - raised again by the awaiter
+            outcome = (None, exc)
+        with contextlib.suppress(RuntimeError):  # the loop has been closed
+            loop.call_soon_threadsafe(deliver, outcome)
+
+    threading.Thread(target=target, name="titoos-step-wait", daemon=True).start()
+    result, error = await future
+    if error is not None:
+        try:
+            raise error
+        finally:
+            error = None  # break the cycle through this frame
+    return result
 
 
 def _abandoned_is_running(agent: Agent) -> bool:

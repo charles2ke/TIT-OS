@@ -2,7 +2,7 @@ import threading
 
 import pytest
 
-from titoos import AgentState, AuditLog, AuditSink, Kernel
+from titoos import AgentState, Approval, AuditLog, AuditSink, FunctionAgent, Kernel
 
 
 def test_decision_is_not_published_until_its_audit_event_is_recorded():
@@ -167,3 +167,48 @@ def test_unregistered_approval_is_not_published_after_audit():
     assert not kernel.approvals
     assert agent.state is AgentState.WAITING
     assert replacement.state is AgentState.READY
+
+
+def test_approval_details_cannot_be_changed_through_public_results():
+    seen = []
+
+    def step(ctx):
+        approval = ctx.request_approval("deploy", details={"hosts": ["staging"]})
+        approval.details["hosts"].append("from-step")
+        seen.append(ctx.request_approval("deploy", details={"hosts": ["staging"]}))
+        ctx.exit()
+
+    kernel = Kernel()
+    kernel.spawn("a", step)
+    kernel.step()
+    (request,) = kernel.approvals
+    request.details["hosts"].append("production")
+    request.to_dict()["details"]["hosts"].append("production")
+    kernel.snapshot().approvals[0].details["hosts"].append("production")
+    assert kernel.approvals[0].details == {"hosts": ["staging"]}
+
+    decided = kernel.approve(request.id)
+    decided.details["hosts"].append("production")
+    kernel.step()
+
+    assert not kernel.errors
+    assert [approval.details for approval in seen] == [{"hosts": ["staging"]}]
+
+
+def test_restored_approval_details_are_independent_of_the_snapshot():
+    def step(ctx):
+        ctx.request_approval("deploy", details={"hosts": ["staging"]})
+
+    kernel = Kernel()
+    kernel.spawn("a", step)
+    kernel.step()
+    snapshot = kernel.snapshot()
+    data = snapshot.approvals[0].to_dict()
+    loaded = Approval.from_dict(data)
+    restored = Kernel.restore(snapshot, {"FunctionAgent": lambda name: FunctionAgent(name, step)})
+
+    data["details"]["hosts"].append("production")
+    snapshot.approvals[0].details["hosts"].append("production")
+
+    assert loaded.details == {"hosts": ["staging"]}
+    assert restored.approvals[0].details == {"hosts": ["staging"]}
