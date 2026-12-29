@@ -547,6 +547,10 @@ class Worker(Agent):
   a coroutine that blocks the event loop cannot be timed out. `CudaBackend`
   rejects agents with a step timeout, since abandoned GPU work could outlive
   the tick barrier.
+  Cancelling the async scheduler also revokes a timed synchronous step's
+  context and tracks surviving work for snapshots and retries. A worker
+  that observes cancellation before invoking the step skips it; an
+  already-started synchronous step cannot be interrupted.
 - A message to an agent that already has `max_mailbox` messages waiting fails
   its sender with `MailboxFull`, or, with `DEAD_LETTER`, is dropped as a dead
   letter. `kernel.bus.send()` from outside a step raises `MailboxFull`. Mail

@@ -854,7 +854,7 @@ class Kernel:
             ctx._guard = _StepGuard(_timed_out(agent, timeout))
             result = agent.step(ctx)
         else:
-            result = await _in_own_thread(self._step_limited, agent, ctx, timeout)
+            result = await self._sync_step_limited_async(agent, ctx, timeout, deadline)
         if not inspect.isawaitable(result):
             return
         task = asyncio.ensure_future(result)
@@ -886,6 +886,92 @@ class Kernel:
         # Mark its exception as seen, so asyncio does not log it as lost.
         task.add_done_callback(lambda done: done.cancelled() or done.exception())
         raise StepTimeout(_timed_out(agent, timeout))
+
+    async def _sync_step_limited_async(
+        self, agent: Agent, ctx: Context, timeout: float, deadline: float
+    ) -> Any:
+        """Run a timed sync step without leaving its startup detached on cancellation."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[tuple[Any, BaseException | None]] = loop.create_future()
+        guard = ctx._guard = _StepGuard(_timed_out(agent, timeout))
+        context = contextvars.copy_context()
+        lock = threading.Lock()
+        discarded = False
+        outcome: tuple[Any, BaseException | None] | None = None
+
+        def discard(result: Any) -> None:
+            if inspect.iscoroutine(result):
+                result.close()
+            elif isinstance(result, asyncio.Future):
+                if isinstance(result, asyncio.Task) and not result.done():
+                    self._track_abandoned(agent, result)
+
+                def cancel() -> None:
+                    if isinstance(result, asyncio.Task):
+                        result.add_done_callback(lambda done: done.cancelled() or done.exception())
+                    result.cancel()
+
+                with contextlib.suppress(RuntimeError):
+                    result.get_loop().call_soon_threadsafe(cancel)
+
+        def deliver(value: tuple[Any, BaseException | None]) -> None:
+            with lock:
+                if not discarded:
+                    future.set_result(value)
+
+        def target() -> None:
+            nonlocal outcome
+            try:
+                guard.check()
+            except StepTimeout:
+                return
+            try:
+                result, error = context.run(agent.step, ctx), None
+            except BaseException as exc:  # noqa: BLE001 - raised by the scheduler
+                result, error = None, exc
+            with lock:
+                if discarded:
+                    discard(result)
+                    return
+                outcome = (result, error)
+                if not inspect.isawaitable(result):
+                    guard.finish()
+                try:
+                    loop.call_soon_threadsafe(deliver, outcome)
+                except RuntimeError:  # the loop has been closed
+                    discard(result)
+
+        thread = threading.Thread(target=target, name=f"titoos-step-{agent.name}", daemon=True)
+        thread.start()
+
+        def abandon(*, only_if_active: bool = False) -> bool:
+            nonlocal discarded
+            with lock:
+                revoked = guard.revoke()
+                if only_if_active and not revoked:
+                    return False
+                discarded = True
+                if outcome is not None:
+                    discard(outcome[0])
+                elif revoked:
+                    self._track_abandoned(agent, thread)
+                return revoked
+
+        try:
+            await asyncio.wait({future}, timeout=max(0.0, deadline - monotonic()))
+            if not future.done() and abandon(only_if_active=True):
+                raise StepTimeout(_timed_out(agent, timeout))
+            result, error = await asyncio.shield(future)
+        except BaseException:
+            if not discarded:
+                abandon()
+            raise
+        if error is not None:
+            try:
+                raise error
+            finally:
+                error = None
+        return result
 
     def _record_failure(self, agent: Agent, exc: BaseException) -> bool:
         agent.state = AgentState.FAILED
@@ -1124,7 +1210,9 @@ class Kernel:
         """Run until the agents finish, go quiescent, or ``max_ticks`` is hit.
 
         Check :attr:`stop_reason` afterwards to tell those cases apart. With a
-        checkpointer, the kernel is saved when this returns.
+        checkpointer, the kernel is saved when this returns. At a finished or
+        quiescent boundary, ``AsyncBackend`` gives abandoned async tasks a
+        bounded chance to finish before that save.
         """
         if max_ticks < 0:
             raise ValueError("max_ticks must not be negative")
@@ -1150,6 +1238,11 @@ class Kernel:
                 self.stop_reason = StopReason.FINISHED
             elif self._is_quiescent(live):
                 self.stop_reason = StopReason.QUIESCENT
+        if (
+            self.stop_reason in (StopReason.FINISHED, StopReason.QUIESCENT)
+            and isinstance(self.backend, AsyncBackend)
+        ):
+            self.backend._progress_abandoned(self)
         if self._checkpointer is not None:
             self._checkpointer._after_run(self)
         return reports

@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 
@@ -6,6 +7,8 @@ from titoos import (
     Agent,
     AgentState,
     AsyncBackend,
+    Checkpointer,
+    FileCheckpointStore,
     Kernel,
     SerialBackend,
     StepTimeout,
@@ -285,6 +288,164 @@ def test_cancelled_async_scheduler_tracks_and_revokes_surviving_step(unregister)
     finally:
         release.set()
         kernel.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("quiescent", "stop_reason"),
+    [(False, StopReason.FINISHED), (True, StopReason.QUIESCENT)],
+)
+def test_repeated_run_progresses_abandoned_tasks_before_terminal_checkpoint(
+    tmp_path, quiescent, stop_reason
+):
+    backend = AsyncBackend()
+    store = FileCheckpointStore(tmp_path / "checkpoints")
+    checkpointer = Checkpointer(store)
+    kernel = Kernel(backend=backend, checkpoint=checkpointer)
+    cleanup_started = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    release = asyncio.Event()
+
+    class CancellationResistant(Agent):
+        step_timeout = 0.01
+
+        async def step(self, ctx):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                cleanup_started.set()
+                await release.wait()
+                cleanup_finished.set()
+
+    class Waiter(Agent):
+        async def step(self, ctx):
+            ctx.wait()
+
+    kernel.register(CancellationResistant("worker"))
+    if quiescent:
+        kernel.register(Waiter("waiter"))
+
+    try:
+        reports = kernel.run(max_ticks=5)
+
+        assert len(reports) == 1
+        assert kernel.stop_reason is stop_reason
+        assert kernel.tick == 1
+        assert cleanup_started.is_set()
+        assert not cleanup_finished.is_set()
+        assert checkpointer.checkpoint_deferred
+        assert store.ticks() == ()
+
+        # A zero-tick run still progresses the loop at this terminal
+        # boundary, but does not schedule another tick.
+        progressed = asyncio.Event()
+        backend._get_loop().call_later(0.01, progressed.set)
+        assert kernel.run(max_ticks=0) == []
+        assert kernel.stop_reason is stop_reason
+        assert kernel.tick == 1
+        assert progressed.is_set()
+        assert not cleanup_finished.is_set()
+
+        backend._get_loop().call_soon_threadsafe(release.set)
+        assert kernel.run(max_ticks=5) == []
+        assert kernel.stop_reason is stop_reason
+        assert kernel.tick == 1
+        assert cleanup_finished.is_set()
+        assert not checkpointer.checkpoint_deferred
+        assert store.ticks() == (1,)
+    finally:
+        backend._get_loop().call_soon_threadsafe(release.set)
+        kernel.shutdown()
+        store.close()
+
+
+@pytest.mark.parametrize("delay_start", [False, True])
+@pytest.mark.parametrize("replace", [False, True])
+def test_cancelled_scheduler_tracks_timed_sync_step(monkeypatch, delay_start, replace):
+    gate = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    errors = []
+    calls = []
+    original_start = threading.Thread.start
+
+    def start(thread):
+        if delay_start and thread.name == "titoos-step-worker":
+            target = thread._target
+
+            def delayed():
+                gate.wait(5)
+                target()
+
+            thread._target = delayed
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+
+    def step(ctx):
+        calls.append(ctx.tick)
+        if ctx.tick != 1:
+            ctx.exit()
+            return
+        started.set()
+        release.wait(5)
+        try:
+            ctx.spawn(SyncCounter("late", 1))
+        except StepTimeout as exc:
+            errors.append(exc)
+
+    async def exercise():
+        kernel = Kernel(backend=AsyncBackend())
+        agent = kernel.spawn("worker", step)
+        agent.step_timeout = 10
+        scheduler = asyncio.create_task(kernel._run_agent_async(agent, 1, []))
+        try:
+            if delay_start:
+                # The thread has started, but its target cannot invoke the step yet.
+                await asyncio.sleep(0)
+            else:
+                while not started.is_set():
+                    await asyncio.sleep(0.001)
+            scheduler.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await scheduler
+
+            worker = agent._abandoned
+            assert isinstance(worker, threading.Thread)
+            assert worker.is_alive()
+            assert agent.state is AgentState.READY
+            if replace:
+                kernel.unregister("worker")
+                replacement = kernel.spawn("worker", lambda ctx: ctx.exit())
+                assert await kernel._run_agent_async(replacement, 2, [])
+            else:
+                agent.step_timeout = 0.02
+                assert not await kernel._run_agent_async(agent, 2, [])
+                assert isinstance(kernel.errors[-1][1], StepTimeout)
+                assert calls == ([] if delay_start else [1])
+                agent.state = AgentState.READY
+
+            with pytest.raises(RuntimeError, match="cannot snapshot while agents are running: worker"):
+                kernel.snapshot()
+            gate.set()
+            release.set()
+            await asyncio.to_thread(worker.join, 2)
+            assert not worker.is_alive()
+            assert len(errors) == (0 if delay_start else 1)
+            with pytest.raises(KeyError):
+                kernel.get("late")
+            kernel.snapshot()
+            if not replace:
+                assert await kernel._run_agent_async(agent, 3, [])
+                assert calls == ([3] if delay_start else [1, 3])
+        finally:
+            gate.set()
+            release.set()
+            worker = agent._abandoned
+            if isinstance(worker, threading.Thread):
+                await asyncio.to_thread(worker.join, 2)
+            kernel.shutdown()
+
+    asyncio.run(asyncio.wait_for(exercise(), 5))
 
 
 def test_empty_async_tick_progresses_abandoned_task_cleanup():

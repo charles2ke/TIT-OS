@@ -150,31 +150,7 @@ class AsyncBackend(ExecutionBackend):
 
     def run_tick(self, kernel, agents, inboxes, tick):
         if not agents:
-            loop = self._loop
-            if loop is not None and not loop.is_closed():
-                with kernel._lock:
-                    pending = [
-                        worker
-                        for worker, _ in kernel._abandoned_work.values()
-                        if isinstance(worker, asyncio.Task)
-                        and worker.get_loop() is loop
-                        and not worker.done()
-                    ]
-                if pending:
-                    async def progress_abandoned() -> None:
-                        await asyncio.wait(
-                            pending, timeout=_ABANDONED_TASK_PROGRESS_SECONDS
-                        )
-
-                    try:
-                        asyncio.get_running_loop()
-                    except RuntimeError:
-                        loop.run_until_complete(progress_abandoned())
-                    else:
-                        raise RuntimeError(
-                            "AsyncBackend.run_tick() cannot be called from a running event "
-                            "loop; await Kernel.run_async() instead"
-                        )
+            self._progress_abandoned(kernel)
             return []
 
         async def gather_all() -> list[bool]:
@@ -194,6 +170,35 @@ class AsyncBackend(ExecutionBackend):
             "AsyncBackend.run_tick() cannot be called from a running event "
             "loop; await Kernel.run_async() instead"
         )
+
+    def _progress_abandoned(self, kernel) -> None:
+        """Boundedly advance abandoned tasks on this backend's event loop."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        with kernel._lock:
+            pending = [
+                worker
+                for worker, _ in kernel._abandoned_work.values()
+                if isinstance(worker, asyncio.Task)
+                and worker.get_loop() is loop
+                and not worker.done()
+            ]
+        if not pending:
+            return
+
+        async def progress() -> None:
+            await asyncio.wait(pending, timeout=_ABANDONED_TASK_PROGRESS_SECONDS)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            loop.run_until_complete(progress())
+        else:
+            raise RuntimeError(
+                "AsyncBackend.run_tick() cannot be called from a running event "
+                "loop; await Kernel.run_async() instead"
+            )
 
     def shutdown(self, wait: bool = True) -> None:
         loop, self._loop = self._loop, None
