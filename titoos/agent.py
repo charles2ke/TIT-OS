@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
+from .approvals import Approval, _make_request
+from .bus import MailboxOverflow
 from .integrations.base import IntegrationProxy
 from .message import BROADCAST, Message, _make_message
+from .usage import Usage
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .bus import _Outbox
@@ -39,6 +43,48 @@ class AgentState(str, Enum):
 _LIVE_STATES = (AgentState.READY, AgentState.RUNNING, AgentState.WAITING)
 
 
+class StepTimeout(TimeoutError):
+    """A step ran longer than its agent's :attr:`Agent.step_timeout`.
+
+    Also raised inside the overrunning step, which cannot be interrupted, once
+    it next uses its context.
+    """
+
+
+class _StepGuard:
+    """Settles whether a step with a time limit finished or timed out."""
+
+    __slots__ = ("_finished", "_lock", "_message", "_revoked")
+
+    def __init__(self, message: str) -> None:
+        self._lock = threading.Lock()
+        self._message = message
+        self._finished = False
+        self._revoked = False
+
+    def finish(self) -> None:
+        with self._lock:
+            self._finished = True
+
+    def revoke(self) -> bool:
+        """Cut the step off from the kernel; ``False`` if it finished first."""
+        with self._lock:
+            if self._finished:
+                return False
+            self._revoked = True
+            return True
+
+    def check(self) -> None:
+        if self._revoked:
+            raise StepTimeout(self._message)
+
+    def set_state(self, agent: "Agent", state: AgentState) -> None:
+        # Under the lock, so a late call cannot overwrite the FAILED state.
+        with self._lock:
+            self.check()
+            agent.state = state
+
+
 @dataclass
 class Context:
     """Everything an agent needs during a single scheduling tick."""
@@ -50,23 +96,31 @@ class Context:
     #: Set by the kernel for the duration of a tick: where :meth:`send` and
     #: :meth:`broadcast` hold messages until the tick barrier.
     _outbox: "_Outbox | None" = field(default=None, init=False, repr=False, compare=False)
+    #: Set by the kernel if the step has a time limit.
+    _guard: "_StepGuard | None" = field(default=None, init=False, repr=False, compare=False)
 
     def send(self, to: str, payload: Any = None, **metadata: Any) -> Message:
         """Send ``payload`` to the agent named ``to``; it arrives next tick.
 
-        An unknown recipient raises :class:`KeyError` at once. Messages sent
-        during a tick are delivered at the barrier, sender by sender in
-        registration order and in the order each agent sent them, so the
-        order of a mailbox is the same with any backend.
+        Messages sent during a tick are delivered at the barrier, sender by
+        sender in registration order and in the order each agent sent them, so
+        the order of a mailbox is the same with any backend. The recipient may
+        be an agent that another one spawns in the same tick. If there is no
+        such agent at the barrier, or its mailbox is full
+        (:attr:`Agent.max_mailbox`), the sender fails there, as if its step
+        had raised, and the message is kept in :attr:`Kernel.dead_letters
+        <titoos.kernel.Kernel.dead_letters>`. Outside a tick the message is
+        delivered at once, and those errors are raised here.
         """
+        self._check()
         message = _make_message(self.agent.name, to, payload, metadata)
         bus = self.kernel.bus
         outbox = self._outbox
         if outbox is None:
             bus.send(message)
             return message
-        recipient = bus._recipient_mailbox(to)
-        if not outbox.stage(message, recipient):
+        if not outbox.stage(message, bus._stage_mailbox(to)):
+            self._check()
             bus.send(message)
         return message
 
@@ -86,6 +140,7 @@ class Context:
         an :class:`~titoos.policy.AccessPolicy` the child may only make the
         integration calls that the running agent may make too.
         """
+        self._check()
         return self.kernel._spawn(self.agent, agent)
 
     def children(self) -> tuple["Agent", ...]:
@@ -103,6 +158,7 @@ class Context:
         kernel's access policy refuses raise its subclass
         :class:`~titoos.policy.AccessDenied`.
         """
+        self._check()
         return self.kernel._call_integration(self.agent, integration, operation, args, kwargs)
 
     def integration(self, name: str) -> "IntegrationProxy":
@@ -115,6 +171,44 @@ class Context:
         """
         return IntegrationProxy(self.kernel.integrations.get(name), partial(self.call, name))
 
+    def request_approval(
+        self, key: str, summary: str = "", details: Mapping[str, Any] | None = None
+    ) -> Approval:
+        """Pause until somebody approves or denies ``key``; true if approved.
+
+        The step ends here: what it sent so far is discarded, and the agent
+        stays paused, whatever mail arrives, until :meth:`Kernel.approve
+        <titoos.kernel.Kernel.approve>` or :meth:`Kernel.deny
+        <titoos.kernel.Kernel.deny>`. Then the step runs again *from the
+        start* with the same inbox, and this call returns the decision. Ask
+        before doing anything that must not happen twice: integration calls,
+        spawned agents and changes to the agent itself are not undone.
+
+        A decision counts only for the same ``key``, ``summary`` and
+        ``details``, and only until the step completes; anything else is asked
+        anew. ``details`` must be JSON-able. A step may ask for several
+        approvals, each under its own key. Call this from the step itself, not
+        from a thread or task it started.
+        """
+        self._check()
+        if self._outbox is None or self._outbox.closed:
+            raise RuntimeError("approval can only be requested during a step")
+        return self.kernel._request_approval(
+            _make_request(self.agent.name, key, summary, details, self.tick)
+        )
+
+    def record_usage(
+        self, model: str, *, input_tokens: int = 0, output_tokens: int = 0, cost: float = 0.0
+    ) -> None:
+        """Account for one call this agent made to ``model``.
+
+        Counts even if the step fails or times out, since the tokens are spent.
+        See :attr:`Kernel.usage <titoos.kernel.Kernel.usage>`.
+        """
+        self.kernel._record_usage(
+            self.agent.name, model, Usage(1, input_tokens, output_tokens, cost)
+        )
+
     def wait(self) -> None:
         """Block the agent until a message arrives.
 
@@ -122,11 +216,21 @@ class Context:
         mailbox is non-empty, so an idle agent costs neither a scheduler slot
         nor a worker thread. Calling :meth:`exit` afterwards still ends it.
         """
-        self.agent.state = AgentState.WAITING
+        self._set_state(AgentState.WAITING)
 
     def exit(self) -> None:
         """Mark the running agent as finished; it will not be scheduled again."""
-        self.agent.state = AgentState.DONE
+        self._set_state(AgentState.DONE)
+
+    def _set_state(self, state: AgentState) -> None:
+        if self._guard is None:
+            self.agent.state = state
+        else:
+            self._guard.set_state(self.agent, state)
+
+    def _check(self) -> None:
+        if self._guard is not None:
+            self._guard.check()
 
 
 class Agent:
@@ -141,6 +245,19 @@ class Agent:
     #: empty for agents the application registered itself. Set by
     #: :meth:`Context.spawn`.
     lineage: tuple[str, ...] = ()
+    #: Seconds a step may take before the agent fails with
+    #: :class:`StepTimeout`; ``None`` for no limit. Python cannot kill a
+    #: thread, so an overrunning step keeps running in the background, cut off
+    #: from the kernel, and a restarted agent waits for it before it steps
+    #: again. A synchronous step with a limit runs in a thread of its own.
+    step_timeout: float | None = None
+    #: The most messages that may be pending for this agent; ``None`` for no
+    #: limit. What the kernel itself puts back or sends is exempt.
+    max_mailbox: int | None = None
+    #: What happens to an agent whose message does not fit in this mailbox.
+    mailbox_overflow: MailboxOverflow = MailboxOverflow.FAIL_SENDER
+    #: The thread or asyncio task of a step that timed out, while it may run.
+    _abandoned: Any = None
 
     def __init__(self, name: str) -> None:
         if not name:

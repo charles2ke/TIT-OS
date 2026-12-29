@@ -13,12 +13,14 @@ Route                   Role      Purpose
                                   is failing.
 ``GET  /metrics``       viewer    Prometheus metrics, if the kernel keeps them.
 ``GET  /api/whoami``    viewer    The caller's name and role.
-``GET  /api/state``     viewer    Tick, agents, mailboxes, errors, reports, audit
-                                  trail and access policy.
+``GET  /api/state``     viewer    Tick, agents, mailboxes, pending approvals, errors,
+                                  reports, audit trail and access policy.
 ``GET  /api/snapshot``  operator  :meth:`Kernel.snapshot` as JSON.
 ``POST /api/step``      operator  Run one tick.
 ``POST /api/run``       operator  Run up to ``{"max_ticks": N}`` ticks.
 ``POST /api/send``      operator  Post ``{"to": ..., "payload": ...}`` onto the bus.
+``POST /api/approve``   operator  Decide on ``{"id": ..., "granted": true or false,
+                                  "reason": ...}``; the caller is the approver.
 ======================  ========  ==================================================
 
 The GUI drives the kernel itself: every tick it runs happens under one lock,
@@ -55,6 +57,7 @@ from importlib import resources
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
+from ..bus import MailboxFull
 from ..message import Message
 from ..metrics import CONTENT_TYPE as METRICS_CONTENT_TYPE
 from .auth import ApiToken, Role, _TokenTable
@@ -106,6 +109,7 @@ def _report(report: "TickReport") -> dict[str, Any]:
         "failed": list(report.failed),
         "waiting": list(report.waiting),
         "restarted": list(report.restarted),
+        "paused": list(report.paused),
     }
 
 
@@ -262,6 +266,7 @@ class KernelGUI:
                     }
                     for name, messages in mailboxes.items()
                 },
+                "approvals": [approval.to_dict() for approval in kernel.approvals],
                 "errors": [
                     {"agent": name, "type": type(exc).__name__, "error": str(exc)}
                     for name, exc in kernel.errors
@@ -348,9 +353,32 @@ class KernelGUI:
                 )
                 if isinstance(exc, KeyError):
                     raise GUIError(exc.args[0]) from None
+                if isinstance(exc, MailboxFull):
+                    raise GUIError(str(exc)) from None
                 raise
             self._audit("gui.send", actor, target=to)
             return _message(message)
+
+    def approve(
+        self, id: str, granted: bool, reason: str | None = None, *, actor: str = "operator"
+    ) -> dict[str, Any]:
+        """Grant or deny the pending approval ``id`` and return the decision.
+
+        ``actor`` is recorded as the approver. Does not wait for a tick or run
+        in progress, which picks the decision up at its next tick.
+        """
+        if not isinstance(id, str) or not id:
+            raise GUIError("'id' must be a non-empty string")
+        if not isinstance(granted, bool):
+            raise GUIError("'granted' must be true or false")
+        if reason is not None and not isinstance(reason, str):
+            raise GUIError("'reason' must be a string")
+        decide = self.kernel.approve if granted else self.kernel.deny
+        try:
+            return decide(id, approver=actor, reason=reason).to_dict()
+        except KeyError as exc:
+            self._audit("gui.approve", actor, outcome="error", error="KeyError")
+            raise GUIError(exc.args[0]) from None
 
     def snapshot(self, *, actor: str = "operator") -> str:
         """The kernel's snapshot as JSON text."""
@@ -687,7 +715,7 @@ def _make_handler(gui: KernelGUI) -> type[BaseHTTPRequestHandler]:
             if not gui._tokens and not self._guard():
                 return
             path = self.path.split("?", 1)[0]
-            if path not in ("/api/step", "/api/run", "/api/send"):
+            if path not in ("/api/step", "/api/run", "/api/send", "/api/approve"):
                 self._error(HTTPStatus.NOT_FOUND, "not found")
                 return
             caller = self._authorize(path, Role.OPERATOR)
@@ -702,6 +730,10 @@ def _make_handler(gui: KernelGUI) -> type[BaseHTTPRequestHandler]:
                     result = gui.step(actor=name)
                 elif path == "/api/run":
                     result = gui.run(data.get("max_ticks", 100), actor=name)
+                elif path == "/api/approve":
+                    result = gui.approve(
+                        data.get("id", ""), data.get("granted"), data.get("reason"), actor=name
+                    )
                 else:
                     result = gui.send(
                         data.get("to", ""), data.get("payload"), data.get("metadata"),

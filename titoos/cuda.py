@@ -46,6 +46,7 @@ import operator
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from importlib import import_module
 from typing import (
     TYPE_CHECKING,
@@ -387,7 +388,11 @@ class CudaBackend(ExecutionBackend):
         outcome: bool | None = None
         try:
             with self.driver.use_device(device):
-                outcome = kernel._run_agent(agent, tick, inbox)
+                # The device is selected per thread, so a step with a time
+                # limit has to select it again in the thread it runs in.
+                outcome = kernel._run_agent(
+                    agent, tick, inbox, partial(self.driver.use_device, device)
+                )
         except Exception as exc:  # noqa: BLE001 - a device that cannot be selected fails the agent, not the OS
             if outcome is False:
                 return False  # the step's own failure is already recorded

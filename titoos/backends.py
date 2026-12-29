@@ -131,7 +131,10 @@ class AsyncBackend(ExecutionBackend):
 
     Agents may define either ``def step(ctx)`` or ``async def step(ctx)``.
     Synchronous agents run inline on the loop, so a blocking one will stall
-    the tick; use :class:`ThreadBackend` for those.
+    the tick; use :class:`ThreadBackend` for those. One with a
+    :attr:`~titoos.agent.Agent.step_timeout` runs in a thread instead. The
+    timeout of an ``async def`` step only takes effect while it awaits: one
+    that blocks the event loop blocks the timeout too.
     """
 
     supports_async_agents = True
@@ -169,4 +172,10 @@ class AsyncBackend(ExecutionBackend):
     def shutdown(self, wait: bool = True) -> None:
         loop, self._loop = self._loop, None
         if loop is not None and not loop.is_closed():
+            # Steps that timed out may still be winding down.
+            pending = asyncio.all_tasks(loop)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                loop.run_until_complete(asyncio.wait(pending, timeout=1))
             loop.close()

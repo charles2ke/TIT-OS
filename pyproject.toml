@@ -32,7 +32,11 @@ Issues = "https://github.com/charles2ke/TitoOS/issues"
 Security = "https://github.com/charles2ke/TitoOS/security/policy"
 
 [project.optional-dependencies]
-test = ["pytest>=9"]
+test = ["pytest>=9", "opentelemetry-sdk>=1.30"]
+otel = ["opentelemetry-sdk>=1.30", "opentelemetry-exporter-otlp-proto-http>=1.30"]
+langgraph = ["langgraph>=1"]
+openai-agents = ["openai-agents>=0.30"]
+crewai = ["crewai>=1.15"]
 
 [tool.setuptools.dynamic]
 version = { attr = "titoos.__version__" }

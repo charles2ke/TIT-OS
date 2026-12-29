@@ -35,6 +35,7 @@ from types import MappingProxyType, ModuleType
 from typing import (
     Any,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Protocol,
@@ -46,6 +47,7 @@ from typing import (
 from ..agent import Agent, Context
 from ..integrations.base import IntegrationError
 from ..message import Message
+from ..usage import Usage
 
 #: Shared read-only mapping reused by outbound messages without metadata.
 _EMPTY_METADATA: Mapping[str, Any] = MappingProxyType({})
@@ -225,6 +227,15 @@ class PlatformAdapter:
             return tuple(result)
         return (Outbound(payload=result),)
 
+    def usage(self, result: Any, turn: PlatformTurn) -> Iterable[tuple[str, Usage]]:
+        """What the turn spent, as ``(model, usage)`` pairs, if the platform says.
+
+        Recorded for the kernel agent as by :meth:`Context.record_usage
+        <titoos.agent.Context.record_usage>`. Override it to add costs, which
+        no SDK reports. The default reports nothing.
+        """
+        return ()
+
     # --- execution ---------------------------------------------------------
 
     def invoke(self, request: Any, turn: PlatformTurn) -> Any:
@@ -347,11 +358,14 @@ class PlatformAgent(Agent):
         #: Completed platform turns, which is what ``max_turns`` counts.
         self.turns = 0
         self._seeded = seed is None
+        #: ``turns`` and ``_seeded`` before the step being run.
+        self._before = (0, self._seeded)
 
     # --- the tick ----------------------------------------------------------
 
     def _begin(self, ctx: Context) -> PlatformTurn | None:
         """The turn to run, or ``None`` when there is nothing to do."""
+        self._before = (self.turns, self._seeded)
         if not ctx.inbox and self._seeded:
             ctx.wait()
             return None
@@ -364,6 +378,11 @@ class PlatformAgent(Agent):
         )
 
     def _finish(self, ctx: Context, result: Any, turn: PlatformTurn) -> None:
+        try:
+            for model, usage in self.adapter.usage(result, turn):
+                ctx.kernel._record_usage(self.name, model, usage)
+        except Exception as exc:  # noqa: BLE001 - normalize the SDK's errors
+            raise self._error("usage", exc) from exc
         try:
             replies = self.adapter.from_platform(result, turn)
         except PlatformError:
@@ -411,6 +430,11 @@ class PlatformAgent(Agent):
             platform=self.adapter.name,
             operation=operation,
         )
+
+    def on_restart(self) -> None:
+        # A reply that cannot be delivered fails the step at the tick barrier,
+        # after the turn was counted; it is going to be run again.
+        self.turns, self._seeded = self._before
 
     def step(self, ctx: Context) -> None:
         turn = self._begin(ctx)
@@ -585,6 +609,9 @@ class PlatformRegistry:
 registry = PlatformRegistry()
 # Built-in adapters, published by import path so registering imports nothing.
 registry.register("a2a", "titoos.platforms.a2a:A2AAdapter")
+registry.register("crewai", "titoos.platforms.crewai:CrewAIAdapter")
+registry.register("langgraph", "titoos.platforms.langgraph:LangGraphAdapter")
+registry.register("openai-agents", "titoos.platforms.openai_agents:OpenAIAgentsAdapter")
 
 
 def register_platform(

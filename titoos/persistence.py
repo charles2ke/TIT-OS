@@ -28,8 +28,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Union
 
 from .agent import Agent, AgentState
+from .approvals import Approval
 from .audit import _key_bytes
 from .message import Message
+from .usage import Usage
 
 #: Builds a bare agent of a given kind for a given name. The kernel restores
 #: its state afterwards, so the factory must not need the saved data.
@@ -125,6 +127,10 @@ class Snapshot:
     agents: tuple[AgentRecord, ...]
     mailboxes: Mapping[str, tuple[Message, ...]] = field(default_factory=dict)
     version: int = SNAPSHOT_VERSION
+    #: The approvals agents wait for, or have been given but not yet used.
+    approvals: tuple[Approval, ...] = ()
+    #: Recorded model usage, by agent and model.
+    usage: Mapping[str, Mapping[str, Usage]] = field(default_factory=dict)
 
     def to_dict(
         self, *, key: bytes | str | None = None, key_id: str | None = None
@@ -145,6 +151,13 @@ class Snapshot:
                 for name, messages in self.mailboxes.items()
             },
         }
+        if self.approvals:
+            data["approvals"] = [approval.to_dict() for approval in self.approvals]
+        if self.usage:
+            data["usage"] = {
+                agent: {model: usage.to_dict() for model, usage in models.items()}
+                for agent, models in self.usage.items()
+            }
         if key is None:
             if key_id is not None:
                 raise ValueError("key_id names a signing key, but no key was given")
@@ -184,6 +197,11 @@ class Snapshot:
                 for name, messages in (data.get("mailboxes") or {}).items()
             },
             version=version,
+            approvals=tuple(Approval.from_dict(a) for a in data.get("approvals") or ()),
+            usage={
+                agent: {model: Usage.from_dict(u) for model, u in models.items()}
+                for agent, models in (data.get("usage") or {}).items()
+            },
         )
 
     def to_json(

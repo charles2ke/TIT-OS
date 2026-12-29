@@ -8,9 +8,51 @@ from __future__ import annotations
 
 import threading
 from collections import defaultdict, deque
-from typing import Any, Iterable, Sequence
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Callable, Iterable, Sequence
 
 from .message import BROADCAST, Message, _make_message
+
+#: Stands for the mailbox of a recipient that did not exist when the message
+#: was sent. It is looked up again at the tick barrier.
+_UNRESOLVED: "deque[Message]" = deque(maxlen=0)
+
+
+class MailboxFull(RuntimeError):
+    """A message did not fit in its recipient's mailbox.
+
+    See :attr:`Agent.max_mailbox <titoos.agent.Agent.max_mailbox>`.
+    """
+
+    def __init__(self, recipient: str) -> None:
+        super().__init__(f"mailbox of {recipient!r} is full")
+        self.recipient = recipient
+
+
+class MailboxOverflow(str, Enum):
+    """What happens when an agent sends to a mailbox that is full.
+
+    The message becomes a dead letter either way.
+    """
+
+    #: Fail the sender with :class:`MailboxFull`, through its restart policy.
+    FAIL_SENDER = "fail_sender"
+    #: Let the sender carry on.
+    DEAD_LETTER = "dead_letter"
+
+
+@dataclass(frozen=True)
+class DeadLetter:
+    """A message no agent will handle, and why."""
+
+    message: Message
+    #: The mailbox it was meant for; for a broadcast, one of several.
+    recipient: str
+    #: ``"unknown_recipient"``, ``"recipient_gone"``, ``"recipient_finished"``,
+    #: ``"recipient_failed"`` or ``"mailbox_full"``.
+    reason: str
+    tick: int
 
 
 class MessageBus:
@@ -19,6 +61,9 @@ class MessageBus:
     def __init__(self) -> None:
         self._mailboxes: dict[str, deque[Message]] = defaultdict(deque)
         self._lock = threading.RLock()
+        #: Returns the most messages a mailbox may hold, or ``None``. Set by
+        #: the kernel. Called with the lock held, so it must not take locks.
+        self._capacity: Callable[[str], int | None] | None = None
 
     def register(self, name: str) -> None:
         """Create an (empty) mailbox for ``name`` if it does not exist yet."""
@@ -26,23 +71,42 @@ class MessageBus:
             self._mailboxes[name]  # noqa: B018 - defaultdict creates the mailbox
 
     def unregister(self, name: str) -> None:
+        self._reclaim(name)
+
+    def _reclaim(self, name: str) -> list[Message]:
+        """Remove the mailbox of ``name`` and return what was still in it."""
         with self._lock:
-            self._mailboxes.pop(name, None)
+            return list(self._mailboxes.pop(name, ()))
 
     def send(self, message: Message) -> None:
-        """Deliver ``message`` to its recipient, or to everyone if broadcast."""
+        """Deliver ``message`` to its recipient, or to everyone if broadcast.
+
+        Raises :class:`MailboxFull`, delivering nothing, if a recipient's
+        mailbox is at its limit.
+        """
+        self._send(message)
+
+    def _send(self, message: Message, *, bounded: bool = True) -> None:
         to = message.to
         with self._lock:
             if to == BROADCAST:
                 sender = message.sender
-                for name, mailbox in self._mailboxes.items():
-                    if name != sender:
-                        mailbox.append(message)
-                return
-            mailbox = self._mailboxes.get(to)
-            if mailbox is None:
-                raise self._unknown_recipient(to)
-            mailbox.append(message)
+                targets = [item for item in self._mailboxes.items() if item[0] != sender]
+            else:
+                mailbox = self._mailboxes.get(to)
+                if mailbox is None:
+                    raise self._unknown_recipient(to)
+                targets = [(to, mailbox)]
+            if bounded and self._capacity is not None:
+                for name, mailbox in targets:
+                    if self._is_full(name, mailbox):
+                        raise MailboxFull(name)
+            for _, mailbox in targets:
+                mailbox.append(message)
+
+    def _is_full(self, name: str, mailbox: deque[Message]) -> bool:
+        limit = None if self._capacity is None else self._capacity(name)
+        return limit is not None and len(mailbox) >= limit
 
     def check_recipient(self, to: str) -> None:
         """Raise the :class:`KeyError` :meth:`send` would for an unknown ``to``."""
@@ -57,38 +121,66 @@ class MessageBus:
                 raise self._unknown_recipient(to)
             return mailbox
 
+    def _stage_mailbox(self, to: str) -> deque[Message] | None:
+        """The mailbox to stage a message for, :data:`_UNRESOLVED` if there is none yet."""
+        if to == BROADCAST:
+            return None
+        with self._lock:
+            return self._mailboxes.get(to, _UNRESOLVED)
+
     def _unknown_recipient(self, to: str) -> KeyError:
-        known = ", ".join(sorted(self._mailboxes)) or "none"
+        with self._lock:
+            known = ", ".join(sorted(self._mailboxes)) or "none"
         return KeyError(f"unknown recipient: {to!r}; mailboxes: {known}")
 
     def deliver(
         self, messages: Iterable[Message | tuple[Message, deque[Message] | None]]
-    ) -> None:
+    ) -> list[tuple[Message, str, str]]:
         """Deliver ``messages`` in order, taking the lock once for the batch.
 
         The kernel uses this at the tick barrier for the messages agents sent
-        during the tick. Their recipients were checked when they were sent, so
-        a message whose recipient's mailbox was removed or replaced is dropped,
-        as it would have been along with the mailbox. Broadcasts
-        reach every mailbox other than the sender's that exists *now*.
+        during the tick. A recipient that did not exist when the message was
+        sent is looked up now, so it does not matter which of two agents of a
+        tick ran first. A message whose recipient's mailbox was removed or
+        replaced since is not delivered. Broadcasts reach every mailbox other
+        than the sender's that exists *now*.
+
+        Returns what could not be delivered, as ``(message, recipient,
+        reason)`` with a reason of :class:`DeadLetter`.
         """
+        undelivered: list[tuple[Message, str, str]] = []
         with self._lock:
             mailboxes = self._mailboxes
+            bounded = self._capacity is not None
             for item in messages:
                 if isinstance(item, Message):
-                    message, recipient = item, mailboxes.get(item.to)
+                    message, recipient = item, _UNRESOLVED
                 else:
                     message, recipient = item
                 to = message.to
                 if to == BROADCAST:
                     sender = message.sender
                     for name, mailbox in mailboxes.items():
-                        if name != sender:
+                        if name == sender:
+                            continue
+                        if bounded and self._is_full(name, mailbox):
+                            undelivered.append((message, name, "mailbox_full"))
+                        else:
                             mailbox.append(message)
                     continue
                 mailbox = mailboxes.get(to)
-                if mailbox is not None and mailbox is recipient:
+                if recipient is _UNRESOLVED:
+                    if mailbox is None:
+                        undelivered.append((message, to, "unknown_recipient"))
+                        continue
+                elif mailbox is not recipient:
+                    undelivered.append((message, to, "recipient_gone"))
+                    continue
+                if bounded and self._is_full(to, mailbox):
+                    undelivered.append((message, to, "mailbox_full"))
+                else:
                     mailbox.append(message)
+        return undelivered
 
     def post(self, sender: str, to: str, payload: Any = None, **metadata: Any) -> Message:
         """Build and send a message in one call."""
@@ -207,6 +299,10 @@ class _Outbox:
                 return False
             messages.append((message, recipient))
             return True
+
+    @property
+    def closed(self) -> bool:
+        return self._messages is None
 
     def close(self) -> list[tuple[Message, deque[Message] | None]]:
         """Stop staging and return the held messages in the order sent."""

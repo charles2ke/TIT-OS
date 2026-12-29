@@ -406,6 +406,48 @@ def test_with_tokens_the_page_and_probes_stay_open(secure_gui):
     assert json.loads(body) == {"status": "ready", "checks": {"audit": True}}
 
 
+def test_operators_decide_on_approvals_under_their_own_name(secure_gui):
+    gui, viewer, operator = secure_gui, VIEWER_TOKEN, OPERATOR_TOKEN
+    decisions = []
+
+    def step(ctx):
+        decisions.append(ctx.request_approval("deploy", "Deploy?", {"version": 2}))
+        ctx.exit()
+
+    gui.kernel.spawn("deployer", step)
+    assert gui.step()["paused"] == ["deployer"]
+    _, _, body = request(gui, "GET", "/api/state", headers=bearer(viewer))
+    (pending,) = json.loads(body)["approvals"]
+    assert (pending["summary"], pending["details"]) == ("Deploy?", {"version": 2})
+
+    decision = {"id": pending["id"], "granted": True, "reason": "ok", "approver": "mallory"}
+    status, _, _ = request(gui, "POST", "/api/approve", decision, headers=bearer(viewer))
+    assert status == 403
+    for bad in ({"granted": "yes"}, {"granted": None}, {"id": ""}, {"id": "x"}, {"reason": 1}):
+        status, _, _ = request(
+            gui, "POST", "/api/approve", {**decision, **bad}, headers=bearer(operator)
+        )
+        assert status == 400
+    status, _, body = request(gui, "POST", "/api/approve", decision, headers=bearer(operator))
+    assert (status, json.loads(body)["status"]) == (200, "granted")
+    status, _, _ = request(gui, "POST", "/api/approve", decision, headers=bearer(operator))
+    assert status == 400  # already decided
+    assert gui.state()["approvals"] == []
+    gui.step()
+    (approval,) = decisions
+    assert (approval.granted, approval.approver, approval.reason) == (True, "alice", "ok")
+    (event,) = audited(gui, "approval.decided")
+    assert event.actor == "alice"
+
+
+def test_sending_to_a_full_mailbox_is_a_bad_request(gui):
+    gui.kernel.get("echo").max_mailbox = 1
+    assert request(gui, "POST", "/api/send", {"to": "echo"})[0] == 200
+    status, _, body = request(gui, "POST", "/api/send", {"to": "echo"})
+    assert status == 400
+    assert "full" in json.loads(body)["error"]
+
+
 def test_metrics_endpoint_serves_the_kernel_series(secure_gui):
     secure_gui.step()
     assert request(secure_gui, "GET", "/metrics")[0] == 401
