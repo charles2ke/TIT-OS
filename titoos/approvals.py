@@ -109,8 +109,10 @@ def _make_request(
     # In the form a snapshot gives back, so that a decision made after a
     # restore still matches the request.
     plain = json.loads(json.dumps(dict(details or {}), allow_nan=False))
+    # Length-prefix both components so separators in names or keys cannot make
+    # two different agent/key pairs share an ID.
     return Approval(
-        id=f"{agent}:{key}@{tick}",
+        id=f"{len(agent)}:{agent}{len(key)}:{key}@{tick}",
         agent=agent,
         key=key,
         summary=summary,

@@ -142,9 +142,9 @@ def test_a_decision_survives_a_restart_but_not_the_step_it_was_for():
     kernel.approve(kernel.approvals[0].id)
     assert kernel.step().restarted == ("a",)
     kernel.step()
-    assert attempts == ["a:go@1", "a:go@1"]
+    assert attempts == ["1:a2:go@1", "1:a2:go@1"]
     kernel.step()
-    assert [a.id for a in kernel.approvals] == ["a:go@4"]
+    assert [a.id for a in kernel.approvals] == ["1:a2:go@4"]
 
 
 def test_several_gates_in_one_step_and_a_changed_request_is_asked_again():
@@ -173,6 +173,21 @@ def test_several_gates_in_one_step_and_a_changed_request_is_asked_again():
     kernel.step()
     assert done == [True]
     assert kernel.snapshot().approvals == ()
+
+
+def test_colons_in_agent_names_and_keys_cannot_collide_in_approval_ids():
+    kernel = Kernel()
+    kernel.spawn("a:b", lambda ctx: ctx.request_approval("c"))
+    kernel.spawn("a", lambda ctx: ctx.request_approval("b:c"))
+
+    kernel.step()
+    first, second = kernel.approvals
+    assert first.id != second.id
+
+    kernel.approve(second.id, approver="alice")
+    assert [(approval.agent, approval.status) for approval in kernel.approvals] == [
+        ("a:b", "pending")
+    ]
 
 
 def test_the_paused_step_gets_its_inbox_back_even_if_it_emptied_the_list():
@@ -241,7 +256,7 @@ def test_the_audit_trail_has_decision_and_approver_but_not_what_was_said():
     assert (decided.action, decided.actor, decided.target, decided.outcome) == (
         "approval.decided", "alice", "deployer", "denied"
     )
-    assert decided.details["approval"] == "deployer:deploy@1"
+    assert decided.details["approval"] == "8:deployer6:deploy@1"
     trail = str([e.to_dict() for e in audit.recent()])
     assert "secret" not in trail and "Deploy?" not in trail and "v2" not in trail
 

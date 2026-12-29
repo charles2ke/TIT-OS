@@ -536,8 +536,9 @@ class Worker(Agent):
   spawn or call through its context, though usage it records still counts. A
   restarted agent first waits for that step to return, for up to
   `step_timeout`, and fails again if it does not. Under `AsyncBackend` the step is cancelled, but
-  a coroutine that blocks the event loop cannot be timed out. The limit does
-  not cover the wait for the GPU at the end of a `CudaBackend` tick.
+  a coroutine that blocks the event loop cannot be timed out. `CudaBackend`
+  rejects agents with a step timeout, since abandoned GPU work could outlive
+  the tick barrier.
 - A message to an agent that already has `max_mailbox` messages waiting fails
   its sender with `MailboxFull`, or, with `DEAD_LETTER`, is dropped as a dead
   letter. `kernel.bus.send()` from outside a step raises `MailboxFull`. Mail
@@ -612,7 +613,8 @@ restored.run()
 
 A snapshot holds the tick number, every agent's lifecycle state, parent link,
 restart count and saved data, plus all pending messages. `snapshot()` raises if
-called while agents are running, e.g. from inside a `step()`.
+called while agents are running, e.g. from inside a `step()` or while an
+abandoned timed-out step is still active.
 
 Behaviour cannot be serialized, so `restore()` takes factories mapping each
 recorded `kind` (the class name) to a callable building a bare agent of that

@@ -15,6 +15,7 @@ Route                   Role      Purpose
 ``GET  /api/whoami``    viewer    The caller's name and role.
 ``GET  /api/state``     viewer    Tick, agents, mailboxes, pending approvals, errors,
                                   reports, audit trail and access policy.
+``GET /api/approvals`` viewer    Pending approvals, without waiting for a GUI run.
 ``GET  /api/snapshot``  operator  :meth:`Kernel.snapshot` as JSON.
 ``POST /api/step``      operator  Run one tick.
 ``POST /api/run``       operator  Run up to ``{"max_ticks": N}`` ticks.
@@ -283,6 +284,10 @@ class KernelGUI:
                 "policy": None if kernel.policy is None else kernel.policy.describe(),
                 "metrics": kernel.metrics is not None,
             }
+
+    def approvals(self) -> list[dict[str, Any]]:
+        """Pending approvals, independently of a GUI run's state lock."""
+        return [approval.to_dict() for approval in self.kernel.approvals]
 
     def step(self, *, actor: str = "operator") -> dict[str, Any]:
         """Run one tick and return its report.
@@ -681,6 +686,7 @@ def _make_handler(gui: KernelGUI) -> type[BaseHTTPRequestHandler]:
                 "/metrics": Role.VIEWER,
                 "/api/whoami": Role.VIEWER,
                 "/api/state": Role.VIEWER,
+                "/api/approvals": Role.VIEWER,
                 "/api/snapshot": Role.OPERATOR,
             }.get(path)
             if needed is None:
@@ -703,6 +709,8 @@ def _make_handler(gui: KernelGUI) -> type[BaseHTTPRequestHandler]:
                 )
             elif path == "/api/state":
                 self._json(HTTPStatus.OK, gui.state())
+            elif path == "/api/approvals":
+                self._json(HTTPStatus.OK, {"approvals": gui.approvals()})
             else:
                 try:
                     text = gui.snapshot(actor=name)

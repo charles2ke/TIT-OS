@@ -232,6 +232,55 @@ def test_gpu_work_finishes_before_the_next_tick():
     assert driver.synced == [0, 1, 1]
 
 
+@pytest.mark.parametrize("max_workers", [1, 2])
+def test_timed_steps_fail_without_running_and_other_agents_continue(max_workers):
+    driver = FakeDriver(1)
+    with make_kernel(driver, max_workers=max_workers) as kernel:
+        called = []
+        timed = kernel.spawn("timed", lambda ctx: called.append("timed"))
+        timed.step_timeout = 0.1
+        timed.restart_policy = RestartPolicy.ON_FAILURE
+        timed.max_restarts = 1
+        kernel.spawn("other", lambda ctx: called.append("other"))
+
+        report = kernel.step()
+
+        assert report.ran == ("other",)
+        assert report.failed == report.restarted == ("timed",)
+        assert called == ["other"]
+        assert isinstance(kernel.errors[0][1], ValueError)
+        assert "does not support step timeouts" in str(kernel.errors[0][1])
+        assert timed._abandoned is None
+
+        timed.step_timeout = None
+        assert kernel.step().ran == ("timed", "other")
+        assert called.count("timed") == 1
+        assert called.count("other") == 2
+
+
+def test_timeout_set_during_device_activation_never_starts_the_step():
+    driver = FakeDriver(1)
+    with make_kernel(driver) as kernel:
+        called = []
+        agent = kernel.spawn("timed", lambda ctx: called.append(True))
+        use_device = driver.use_device
+
+        @contextlib.contextmanager
+        def set_timeout(index):
+            agent.step_timeout = 5
+            with use_device(index):
+                yield
+
+        driver.use_device = set_timeout
+        report = kernel.step()
+
+        assert report.failed == ("timed",)
+        assert called == []
+        assert isinstance(kernel.errors[0][1], ValueError)
+        assert "does not support step timeouts" in str(kernel.errors[0][1])
+        assert driver.current() is None
+
+
 def test_an_asynchronous_error_fails_the_agents_that_ran_on_the_device():
     driver = FakeDriver(2)
     kernel = make_kernel(driver)

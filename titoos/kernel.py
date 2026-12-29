@@ -504,7 +504,7 @@ class Kernel:
         if instruments is not None:
             instruments.dead_letters.labels(reason).inc()
 
-    def _supervise(self, agent: Agent, inbox: list[Message]) -> bool:
+    def _supervise(self, agent: Agent, inbox: Sequence[Message]) -> bool:
         """Apply ``agent``'s restart policy after a failure.
 
         Returns ``True`` if the agent was restarted. Runs at the tick barrier
@@ -708,13 +708,14 @@ class Kernel:
     async def _step_limited_async(self, agent: Agent, ctx: Context, timeout: float) -> None:
         """Await a step on the event loop, giving up after ``timeout`` seconds."""
         deadline = monotonic() + timeout
-        if self.backend._is_async_agent(agent):
-            previous = agent._abandoned
-            if isinstance(previous, asyncio.Task) and not previous.done():
+        previous = agent._abandoned
+        if isinstance(previous, asyncio.Task):
+            if not previous.done():
                 await asyncio.wait({previous}, timeout=timeout)
                 if not previous.done():
                     raise StepTimeout(_still_running(agent, timeout))
             agent._abandoned = None
+        if self.backend._is_async_agent(agent):
             ctx._guard = _StepGuard(_timed_out(agent, timeout))
             result = agent.step(ctx)
         else:
@@ -793,7 +794,7 @@ class Kernel:
         if paused:
             waiting.extend([agent.name for agent in live if agent.name in paused])
             live = tuple([agent for agent in live if agent.name not in paused])
-        # What agents with an approval were given, for them to be given again.
+        # What each agent was given, for it to be given again on failure or approval.
         received: dict[str, Sequence[Message]] = {}
         for agent, inbox in zip(live, self.bus.receive_many([a.name for a in live])):
             held = self._approvals.get(agent.name)
@@ -851,8 +852,8 @@ class Kernel:
         # applied first and escalation second, so a parent that failed and was
         # restarted in this same tick is still notified about its children.
         casualties = [
-            (agent, received[agent.name] if agent.name in self._approvals else inbox)
-            for agent, inbox, ok in zip(scheduled, inboxes, outcomes)
+            (agent, received[agent.name])
+            for agent, ok in zip(scheduled, outcomes)
             if not ok
         ]
         restarted = tuple(
@@ -1025,10 +1026,19 @@ class Kernel:
         """
         with self._lock:
             running = [a.name for a in self._agents.values() if a.state is AgentState.RUNNING]
+            running.extend(
+                a.name
+                for a in self._agents.values()
+                if (
+                    isinstance(a._abandoned, threading.Thread) and a._abandoned.is_alive()
+                ) or (
+                    isinstance(a._abandoned, asyncio.Task) and not a._abandoned.done()
+                )
+            )
             if running:
                 raise RuntimeError(
                     "cannot snapshot while agents are running: "
-                    f"{', '.join(sorted(running))}"
+                    f"{', '.join(sorted(set(running)))}"
                 )
             records = tuple(
                 AgentRecord(

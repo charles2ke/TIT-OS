@@ -45,6 +45,7 @@
   const routes = {
     "GET /api/whoami": () => reply(200, { name: "anonymous", role: "operator", auth: false }),
     "GET /api/state": () => reply(200, { ...states[ticks], stop_reason: stopReason }),
+    "GET /api/approvals": () => reply(200, { approvals: states[ticks].approvals || [] }),
     "POST /api/step": step,
     "POST /api/run": run,
   };

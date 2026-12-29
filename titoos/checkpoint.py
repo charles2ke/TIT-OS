@@ -258,5 +258,4 @@ class Checkpointer:
             self.save(kernel)
 
     def _after_run(self, kernel: "Kernel") -> None:
-        if kernel.tick > (self._last or 0):
-            self.save(kernel)
+        self.save(kernel)

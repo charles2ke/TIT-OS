@@ -161,6 +161,9 @@ const OPERATOR_CONTROLS = ["step", "run", "max-ticks", "send-to", "send-payload"
 let role = null;
 // The approvals on the page, so a refresh leaves a half-typed reason alone.
 let shownApprovals = null;
+let approvalRefresh = 0;
+let approvalRendered = 0;
+let stateRefreshing = false;
 
 class AuthError extends Error {}
 
@@ -221,6 +224,7 @@ async function api(method, path, body) {
 
 function showLogin(message) {
   role = null;
+  approvalRendered = ++approvalRefresh;
   $("app").hidden = true;
   $("who").hidden = true;
   // Whoever signs in next must not see what the last user typed or did.
@@ -305,12 +309,6 @@ function render(state) {
     return row;
   }), "No agents registered.", "tr");
 
-  const approvals = JSON.stringify(state.approvals);
-  if (approvals !== shownApprovals) {
-    fill($("approvals"), state.approvals.map(approvalItem), "Nothing is waiting for approval.");
-    shownApprovals = approvals;
-  }
-
   fill($("mailboxes"), Object.entries(state.mailboxes).filter(([, box]) => box.count).map(([name, box]) => {
     const item = el("li");
     item.append(el("b", name), el("span", ` - ${box.count} pending`, "muted"));
@@ -373,13 +371,41 @@ function render(state) {
   if ([...select.options].some((o) => o.value === current)) select.value = current;
 }
 
+function renderApprovals(approvals) {
+  const current = JSON.stringify(approvals);
+  if (current !== shownApprovals) {
+    fill($("approvals"), approvals.map(approvalItem), "Nothing is waiting for approval.");
+    shownApprovals = current;
+  }
+}
+
+async function refreshApprovals() {
+  const sequence = ++approvalRefresh;
+  try {
+    const result = await api("GET", "/api/approvals");
+    if (role !== null && sequence > approvalRendered) {
+      approvalRendered = sequence;
+      renderApprovals(result.approvals);
+    }
+  } catch (err) {
+    if (sequence <= approvalRendered) return;
+    if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
+    else show(`Approval refresh failed: ${err.message}`, true);
+  }
+}
+
 async function refresh() {
   if (role === null) return;
+  refreshApprovals();
+  if (stateRefreshing) return;
+  stateRefreshing = true;
   try {
     render(await api("GET", "/api/state"));
   } catch (err) {
     if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
     else show(`Refresh failed: ${err.message}`, true);
+  } finally {
+    stateRefreshing = false;
   }
 }
 

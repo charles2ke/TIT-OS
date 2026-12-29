@@ -8,6 +8,7 @@ import threading
 import urllib.error
 import urllib.request
 from importlib import resources
+from pathlib import Path
 
 import pytest
 
@@ -285,6 +286,18 @@ def test_replay_page_needs_its_anchors_once_whatever_the_line_endings(monkeypatc
         replay_page({})
 
 
+@pytest.mark.parametrize("scenario", ["replay", "dashboard"])
+def test_dashboard_javascript_approvals(scenario):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is needed to exercise the dashboard JavaScript")
+    subprocess.run(
+        [node, str(Path(__file__).with_name("gui_dashboard_test.js")), scenario],
+        check=True,
+        timeout=10,
+    )
+
+
 def test_probes_answer_any_host_but_keep_details_local(gui):
     foreign = {"Host": f"10.1.2.3:{gui.port}"}
     status, _, body = request(gui, "GET", "/healthz", headers=foreign)
@@ -438,6 +451,50 @@ def test_operators_decide_on_approvals_under_their_own_name(secure_gui):
     assert (approval.granted, approval.approver, approval.reason) == (True, "alice", "ok")
     (event,) = audited(gui, "approval.decided")
     assert event.actor == "alice"
+
+
+def test_approvals_are_visible_during_a_gui_run():
+    approval_started = threading.Event()
+    busy_started = threading.Event()
+    release_busy = threading.Event()
+
+    class RequestApproval(Agent):
+        def step(self, ctx):
+            approval_started.set()
+            ctx.request_approval("deploy", "Deploy?")
+
+    class BusyAgent(Agent):
+        def __init__(self):
+            super().__init__("busy")
+            self.steps = 0
+
+        def step(self, ctx):
+            self.steps += 1
+            if self.steps == 2:
+                busy_started.set()
+                release_busy.wait(timeout=10)
+
+    kernel = Kernel()
+    kernel.register(RequestApproval("deployer"))
+    kernel.register(BusyAgent())
+    with KernelGUI(kernel).start() as gui:
+        run = threading.Thread(target=lambda: gui.run(max_ticks=2))
+        run.start()
+        try:
+            assert approval_started.wait(timeout=2)
+            assert busy_started.wait(timeout=2)
+            assert run.is_alive()
+            status, _, body = request(gui, "GET", "/api/approvals")
+            assert status == 200
+            (approval,) = json.loads(body)["approvals"]
+            assert (approval["agent"], approval["key"], approval["status"]) == (
+                "deployer", "deploy", "pending"
+            )
+            assert run.is_alive()
+        finally:
+            release_busy.set()
+            run.join(timeout=2)
+        assert not run.is_alive()
 
 
 def test_sending_to_a_full_mailbox_is_a_bad_request(gui):

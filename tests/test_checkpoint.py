@@ -92,6 +92,38 @@ def test_every_n_ticks_and_when_the_run_stops(new_store):
     assert store.ticks() == (3, 6, 7)
 
 
+def test_run_saves_the_initial_state_even_without_advancing(new_store):
+    store = new_store()
+    kernel = Kernel(checkpoint=Checkpointer(store))
+    kernel.register(Counter("a"))
+
+    kernel.run(0)
+
+    assert store.ticks() == (0,)
+    assert resume(store).get("a").count == 0
+
+
+def test_run_saves_changes_even_when_an_approval_paused_kernel_is_quiescent(new_store):
+    class ApprovalWaiter(Agent):
+        def step(self, ctx):
+            ctx.request_approval("continue")
+            ctx.wait()
+
+    store = new_store()
+    checkpointer = Checkpointer(store)
+    kernel = Kernel(checkpoint=checkpointer)
+    kernel.register(ApprovalWaiter("a"))
+    kernel.run()
+    kernel.bus.post("user", "a", "mail while paused")
+
+    assert kernel.run() == []
+    assert kernel.tick == 1
+    restored = Kernel.resume(checkpointer, {"ApprovalWaiter": ApprovalWaiter})
+    assert [message.payload for message in restored.bus.receive("a")] == [
+        "mail while paused"
+    ]
+
+
 def test_resume_carries_on_and_setup_only_runs_once(new_store):
     store = new_store()
     resume(store).run(3)

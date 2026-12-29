@@ -80,6 +80,30 @@ def test_an_unknown_recipient_fails_the_sender_through_its_restart_policy():
     assert reasons(kernel) == [("x", "nobody", "unknown_recipient")] * 2
 
 
+@pytest.mark.parametrize("restart", [True, False])
+def test_delivery_failure_preserves_the_original_inbox(restart):
+    seen = []
+
+    def step(ctx):
+        seen.append([message.payload for message in ctx.inbox])
+        ctx.inbox.clear()
+        ctx.send("missing", "reply")
+
+    kernel = Kernel()
+    agent = kernel.spawn("worker", step)
+    if restart:
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        agent.max_restarts = 1
+    kernel.bus.post("user", "worker", "job")
+    report = kernel.step()
+    assert report.failed == ("worker",)
+    if restart:
+        assert [message.payload for message in kernel.bus.receive("worker")] == ["job"]
+    else:
+        assert ("job", "worker", "recipient_failed") in reasons(kernel)
+    assert seen == [["job"]]
+
+
 def test_mail_for_finished_and_failed_agents_becomes_dead_letters_but_broadcasts_do_not():
     kernel = Kernel()
 
@@ -257,6 +281,35 @@ def test_a_restarted_agent_never_overlaps_its_abandoned_step(backend):
         assert agent.state is AgentState.DONE
 
 
+def test_snapshot_refuses_to_save_a_still_running_timed_out_agent():
+    release = threading.Event()
+    saved = []
+
+    class Stuck(Agent):
+        step_timeout = 0.05
+
+        def step(self, ctx):
+            release.wait(5)
+
+        def save_state(self):
+            saved.append(True)
+            return {}
+
+    kernel = Kernel()
+    agent = kernel.register(Stuck("a"))
+    try:
+        assert kernel.step().failed == ("a",)
+        with pytest.raises(RuntimeError, match="cannot snapshot while agents are running: a"):
+            kernel.snapshot()
+        assert not saved
+    finally:
+        release.set()
+        agent._abandoned.join(5)
+        kernel.shutdown()
+    kernel.snapshot()
+    assert saved == [True]
+
+
 def test_a_coroutine_that_refuses_to_be_cancelled_does_not_hold_up_the_tick():
     class Stubborn(Agent):
         step_timeout = 0.05
@@ -278,6 +331,34 @@ def test_a_coroutine_that_refuses_to_be_cancelled_does_not_hold_up_the_tick():
     kernel.shutdown()
     assert cancelled
     assert agent.state is AgentState.FAILED
+
+
+def test_sync_step_returning_coroutine_does_not_overlap_a_cancelled_turn():
+    release = threading.Event()
+    calls = []
+
+    def step(ctx):
+        calls.append(ctx.tick)
+
+        async def work():
+            while not release.is_set():
+                try:
+                    await asyncio.sleep(0.01)
+                except asyncio.CancelledError:
+                    pass
+
+        return work()
+
+    with Kernel(backend=AsyncBackend()) as kernel:
+        agent = kernel.spawn("a", step)
+        agent.step_timeout = 0.05
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        assert kernel.step().restarted == ("a",)
+        assert kernel.step().restarted == ("a",)
+        assert calls == [1]
+        release.set()
+        kernel.step()
+        assert calls == [1, 3]
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
