@@ -211,4 +211,6 @@ def test_restored_approval_details_are_independent_of_the_snapshot():
     snapshot.approvals[0].details["hosts"].append("production")
 
     assert loaded.details == {"hosts": ["staging"]}
+    assert loaded.id == snapshot.approvals[0].id
     assert restored.approvals[0].details == {"hosts": ["staging"]}
+    assert restored.approvals[0].id == snapshot.approvals[0].id

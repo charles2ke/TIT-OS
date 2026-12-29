@@ -19,6 +19,7 @@ others can write, and verify them on load::
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -234,6 +235,8 @@ class Snapshot:
         old file or the new one, never half of one. The file is created
         readable by its owner only. ``key`` and ``key_id`` sign it as for
         :meth:`to_dict`; other keyword arguments go to :func:`json.dumps`.
+        Directory syncing is best effort where unsupported. Other sync errors
+        propagate, even though the new file may already have been renamed.
         """
         text = self.to_json(key=key, key_id=key_id, **kwargs)
         _write_atomically(os.fspath(path), text.encode("utf-8"))
@@ -319,12 +322,24 @@ def _write_atomically(path: str, data: bytes) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
-    # Make the rename itself durable. Best effort: not every platform or
-    # filesystem lets a directory be opened and synced.
+    # Make the rename itself durable where directory syncing is supported.
     if os.name == "posix":
-        with contextlib.suppress(OSError):
+        unsupported = {
+            getattr(errno, name)
+            for name in ("EINVAL", "ENOSYS", "ENOTSUP", "EOPNOTSUPP")
+            if hasattr(errno, name)
+        }
+        try:
             dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError as exc:
+            if exc.errno not in unsupported:
+                raise
+        else:
             try:
-                os.fsync(dir_fd)
+                try:
+                    os.fsync(dir_fd)
+                except OSError as exc:
+                    if exc.errno not in unsupported:
+                        raise
             finally:
                 os.close(dir_fd)

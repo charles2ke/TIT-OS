@@ -21,6 +21,7 @@ from titoos import (
     StopReason,
     ThreadBackend,
 )
+from titoos.approvals import _make_request
 
 BACKENDS = [SerialBackend, lambda: ThreadBackend(4), AsyncBackend]
 
@@ -53,6 +54,13 @@ def setup(kernel, other=lambda ctx: None):
     kernel.spawn("other", other)
     kernel.bus.post("user", "deployer", "v2")
     return agent
+
+
+def test_identical_replayed_requests_get_fresh_ids():
+    first = _make_request("a", "go", "", None, 1)
+    replay = _make_request("a", "go", "", None, 1)
+
+    assert first.id != replay.id
 
 
 @pytest.mark.parametrize("granted", [True, False])
@@ -129,6 +137,47 @@ def test_an_approval_survives_a_signed_snapshot(decide_first):
     assert restored.get("deployer").log == [(["v2"], True, "alice", None)]
 
 
+def test_replaying_a_pre_request_snapshot_rejects_delayed_ids_and_restores_current_ids():
+    baseline = Kernel()
+    baseline.spawn("a", lambda ctx: ctx.wait())
+    pre_request = baseline.snapshot()
+
+    def restore_with(details):
+        return Kernel.restore(
+            pre_request,
+            {
+                "FunctionAgent": lambda name: FunctionAgent(
+                    name, lambda ctx: ctx.request_approval("deploy", details=details)
+                )
+            },
+        )
+
+    original = restore_with({"revision": "old"})
+    original.step()
+    old_id = original.approvals[0].id
+
+    replay = restore_with({"revision": "new"})
+    replay.step()
+    current_id = replay.approvals[0].id
+
+    assert current_id != old_id
+    with pytest.raises(KeyError):
+        replay.approve(old_id)
+    assert replay.approve(current_id).granted
+
+    pending_snapshot = original.snapshot()
+    restored_pending = Kernel.restore(
+        pending_snapshot,
+        {
+            "FunctionAgent": lambda name: FunctionAgent(
+                name, lambda ctx: ctx.request_approval("deploy", details={"revision": "old"})
+            )
+        },
+    )
+    assert restored_pending.approvals[0].id == old_id
+    assert restored_pending.approve(old_id).granted
+
+
 def test_a_decision_survives_a_restart_but_not_the_step_it_was_for():
     attempts = []
 
@@ -141,12 +190,14 @@ def test_a_decision_survives_a_restart_but_not_the_step_it_was_for():
     kernel = Kernel()
     kernel.spawn("a", step).restart_policy = RestartPolicy.ON_FAILURE
     kernel.step()
-    kernel.approve(kernel.approvals[0].id)
+    original_id = kernel.approvals[0].id
+    kernel.approve(original_id)
     assert kernel.step().restarted == ("a",)
     kernel.step()
-    assert attempts == ["1:a2:go@1", "1:a2:go@1"]
+    assert attempts == [original_id, original_id]
     kernel.step()
-    assert [a.id for a in kernel.approvals] == ["1:a2:go@4"]
+    assert len(kernel.approvals) == 1
+    assert kernel.approvals[0].id != original_id
 
 
 @pytest.mark.parametrize(
@@ -327,6 +378,7 @@ def test_the_audit_trail_has_decision_and_approver_but_not_what_was_said():
     kernel.step()
     assert "titoos_approvals_pending 1" in metrics.render()
     assert 'titoos_agent_steps_total{outcome="paused"} 1' in metrics.render()
+    approval_id = kernel.approvals[0].id
     kernel.deny(kernel.approvals[0].id, approver="alice", reason="secret")
     asked, decided = [e for e in audit.recent() if e.action.startswith("approval.")]
     assert (asked.action, asked.actor, asked.target) == (
@@ -335,7 +387,7 @@ def test_the_audit_trail_has_decision_and_approver_but_not_what_was_said():
     assert (decided.action, decided.actor, decided.target, decided.outcome) == (
         "approval.decided", "alice", "deployer", "denied"
     )
-    assert decided.details["approval"] == "8:deployer6:deploy@1"
+    assert decided.details["approval"] == approval_id
     trail = str([e.to_dict() for e in audit.recent()])
     assert "secret" not in trail and "Deploy?" not in trail and "v2" not in trail
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 
@@ -28,7 +29,7 @@ DENIED = "denied"
 class Approval:
     """A request for approval and, once made, the decision. True only if granted."""
 
-    #: Names this request: the agent, the key and the tick it was made in.
+    #: Uniquely names this request, including across replayed steps.
     id: str
     agent: str
     #: What is being approved, e.g. ``"deploy"``. Recorded in the audit trail.
@@ -129,10 +130,10 @@ def _make_request(
     # In the form a snapshot gives back, so that a decision made after a
     # restore still matches the request.
     plain = json.loads(json.dumps(dict(details or {}), allow_nan=False))
-    # Length-prefix both components so separators in names or keys cannot make
-    # two different agent/key pairs share an ID.
+    # Keep the agent, key and tick visible for diagnostics, while the nonce
+    # distinguishes separately created requests with otherwise identical data.
     return Approval(
-        id=f"{len(agent)}:{agent}{len(key)}:{key}@{tick}",
+        id=f"{len(agent)}:{agent}{len(key)}:{key}@{tick}:{uuid.uuid4().hex}",
         agent=agent,
         key=key,
         summary=summary,
