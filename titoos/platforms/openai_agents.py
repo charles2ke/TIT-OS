@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import weakref
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..usage import Usage
@@ -46,10 +48,24 @@ class OpenAIAgentsAdapter(PlatformAdapter):
         self.is_async = is_async
         #: The conversation so far, by kernel agent.
         self._history: dict[str, list[Any]] = {}
+        self._loaded: dict[str, list[Any]] = {}
+        self._instances: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
+        self._state_lock = threading.RLock()
+        self._loading_instance = threading.local()
+
+    def agent(self, name: str, **options: Any) -> Any:
+        agent = super().agent(name, **options)
+        with self._state_lock:
+            if name in self._loaded:
+                agent._platform_session["history"] = self._loaded.pop(name)
+            self._instances[name] = agent
+        return agent
 
     def to_platform(self, turn: PlatformTurn) -> list[Any]:
         payloads = turn.payloads or (() if turn.seed is None else (turn.seed,))
-        history = self._history.get(turn.agent, ()) if self.remember else ()
+        histories = self._history if turn._session is None else turn._session
+        key = turn.agent if turn._session is None else "history"
+        history = histories.get(key, ()) if self.remember else ()
         return [
             *history,
             *({"role": "user", "content": _content(payload)} for payload in payloads),
@@ -67,7 +83,9 @@ class OpenAIAgentsAdapter(PlatformAdapter):
 
     def _done(self, result: Any, turn: PlatformTurn) -> Any:
         if self.remember and not result.interruptions:
-            self._history[turn.agent] = result.to_input_list()
+            histories = self._history if turn._session is None else turn._session
+            key = turn.agent if turn._session is None else "history"
+            histories[key] = result.to_input_list()
         return result
 
     def from_platform(self, result: Any, turn: PlatformTurn) -> Sequence[Outbound]:
@@ -90,12 +108,26 @@ class OpenAIAgentsAdapter(PlatformAdapter):
             yield name, Usage(usage.requests, usage.input_tokens, usage.output_tokens)
 
     def save_state(self) -> dict[str, Any]:
-        return {"history": {agent: list(items) for agent, items in self._history.items()}}
+        with self._state_lock:
+            history = {agent: list(items) for agent, items in self._history.items()}
+            for name, agent in list(self._instances.items()):
+                history[name] = list(agent._platform_session.get("history", ()))
+            return {"history": history}
 
     def load_state(self, data: dict[str, Any]) -> None:
         # Merged, as agents sharing the adapter each load what was saved.
-        for agent, items in (data.get("history") or {}).items():
-            self._history[agent] = list(items)
+        with self._state_lock:
+            for name, items in (data.get("history") or {}).items():
+                history = list(items)
+                self._history[name] = history
+                if getattr(self._loading_instance, "active", False):
+                    continue
+                agent = self._instances.get(name)
+                if agent is None:
+                    self._loaded[name] = list(history)
+                else:
+                    agent._platform_session["history"] = list(history)
+                    self._loaded.pop(name, None)
 
     def save_agent_state(self, agent: str) -> dict[str, Any]:
         save_state = self.save_state
@@ -105,7 +137,11 @@ class OpenAIAgentsAdapter(PlatformAdapter):
             state = {}
         else:
             state = dict(save_state())
-        state["history"] = list(self._history.get(agent, ()))
+        with self._state_lock:
+            instance = self._instances.get(agent)
+            history = (self._history.get(agent, ()) if instance is None
+                       else instance._platform_session.get("history", ()))
+            state["history"] = list(history)
         return state
 
     def load_agent_state(self, agent: str, data: dict[str, Any]) -> None:
@@ -119,6 +155,21 @@ class OpenAIAgentsAdapter(PlatformAdapter):
             history = ()
         state["history"] = {agent: list(history)}
         self.load_state(state)
+
+    def _save_instance_state(self, agent: Any) -> dict[str, Any]:
+        state = self.save_agent_state(agent.name)
+        state["history"] = list(agent._platform_session.get("history", ()))
+        return state
+
+    def _load_instance_state(self, agent: Any, data: dict[str, Any]) -> None:
+        with self._state_lock:
+            self._loading_instance.active = True
+            try:
+                self.load_agent_state(agent.name, data)
+                agent._platform_session["history"] = list(self._history.get(agent.name, ()))
+                self._loaded.pop(agent.name, None)
+            finally:
+                self._loading_instance.active = False
 
 
 def _content(payload: Any) -> str:

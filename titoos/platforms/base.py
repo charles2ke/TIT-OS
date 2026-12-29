@@ -115,6 +115,7 @@ class PlatformTurn:
     messages: tuple[Message, ...] = ()
     #: Input for the very first turn of a platform nobody has written to yet.
     seed: Any = None
+    _session: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @property
     def payloads(self) -> tuple[Any, ...]:
@@ -294,6 +295,12 @@ class PlatformAdapter:
         """Restore one agent's state, defaulting to the adapter-wide contract."""
         self.load_state(data)
 
+    def _save_instance_state(self, agent: "PlatformAgent") -> dict[str, Any]:
+        return self.save_agent_state(agent.name)
+
+    def _load_instance_state(self, agent: "PlatformAgent", data: dict[str, Any]) -> None:
+        self.load_agent_state(agent.name, data)
+
     def close(self) -> None:
         """Release any resources held, e.g. a session or a subprocess."""
 
@@ -383,6 +390,7 @@ class PlatformAgent(Agent):
         if max_turns is not None and max_turns < 1:
             raise ValueError("max_turns must be at least 1")
         self.adapter = adapter
+        self._platform_session: dict[str, Any] = {}
         self.seed = seed
         self.reply_to = reply_to
         self.broadcast = broadcast
@@ -411,9 +419,13 @@ class PlatformAgent(Agent):
             tick=ctx.tick,
             messages=tuple(ctx.inbox),
             seed=seed,
+            _session=ctx._platform_session,
         )
 
     def _finish(self, ctx: Context, result: Any, turn: PlatformTurn) -> None:
+        with ctx.kernel._lock:
+            if self._platform_session is not turn._session:
+                return
         try:
             for model, usage in self.adapter.usage(result, turn):
                 ctx.kernel._record_usage(self.name, model, usage)
@@ -427,14 +439,17 @@ class PlatformAgent(Agent):
             raise self._error("from_platform", exc) from exc
         for reply in replies:
             self._dispatch(ctx, reply, turn)
-        self._seeded = True
-        self.turns += 1
-        if self.max_turns is not None and self.turns >= self.max_turns:
-            ctx.exit()
-            return
-        # Nothing more to do until someone writes again; waiting keeps the
-        # kernel from spending a platform call on an empty mailbox next tick.
-        ctx.wait()
+        with ctx.kernel._lock:
+            if self._platform_session is not turn._session:
+                return
+            self._seeded = True
+            self.turns += 1
+            if self.max_turns is not None and self.turns >= self.max_turns:
+                ctx.exit()
+                return
+            # Nothing more to do until someone writes again; waiting keeps the
+            # kernel from spending a platform call on an empty mailbox next tick.
+            ctx.wait()
 
     def _dispatch(self, ctx: Context, reply: Outbound, turn: PlatformTurn) -> None:
         if reply.broadcast or (reply.to is None and self.broadcast):
@@ -517,7 +532,7 @@ class PlatformAgent(Agent):
         return {
             "turns": self.turns,
             "seeded": self._seeded,
-            "platform": self.adapter.save_agent_state(self.name),
+            "platform": self.adapter._save_instance_state(self),
         }
 
     def load_state(self, data: dict[str, Any]) -> None:
@@ -525,7 +540,7 @@ class PlatformAgent(Agent):
         self._seeded = bool(data.get("seeded", self.seed is None))
         self._before = None
         self._before_context = None
-        self.adapter.load_agent_state(self.name, dict(data.get("platform") or {}))
+        self.adapter._load_instance_state(self, dict(data.get("platform") or {}))
 
 
 class AsyncPlatformAgent(PlatformAgent):

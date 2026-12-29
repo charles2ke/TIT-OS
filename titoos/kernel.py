@@ -423,6 +423,8 @@ class Kernel:
             agent = self._agents.pop(name, None)
             if agent is not None:
                 self._pending_restarts.pop(id(agent), None)
+                if hasattr(agent, "_platform_session"):
+                    agent._platform_session = {}
             self._approvals.pop(name, None)
         for message in self.bus._reclaim(name):
             self._dead_letter(message, name, "recipient_gone")

@@ -226,7 +226,7 @@ def test_openai_interrupted_run_records_usage_without_saving_history(monkeypatch
         lambda *args, **kwargs: SimpleNamespace(Runner=runner),
     )
     adapter = OpenAIAgentsAdapter(SimpleNamespace(model="fake-model"))
-    adapter._history["assistant"] = ["previous"]
+    adapter.load_state({"history": {"assistant": ["previous"]}})
     kernel = Kernel()
     kernel.register(adapter.agent("assistant", seed="start"))
     assert kernel.step().failed == ("assistant",)

@@ -108,6 +108,12 @@ class Context:
     _outbox: "_Outbox | None" = field(default=None, init=False, repr=False, compare=False)
     #: Set by the kernel if the step has a time limit.
     _guard: "_StepGuard | None" = field(default=None, init=False, repr=False, compare=False)
+    _platform_session: dict[str, Any] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self._platform_session = getattr(self.agent, "_platform_session", None)
 
     def send(self, to: str, payload: Any = None, **metadata: Any) -> Message:
         """Send ``payload`` to the agent named ``to``; it arrives next tick.
