@@ -149,6 +149,54 @@ def test_a_decision_survives_a_restart_but_not_the_step_it_was_for():
     assert [a.id for a in kernel.approvals] == ["1:a2:go@4"]
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(True, 1), (False, 0), (1, True), (0, False)],
+)
+def test_boolean_and_numeric_details_require_separate_approvals(before, after):
+    details = {"nested": [{"value": before}]}
+    executed = []
+
+    def step(ctx):
+        approval = ctx.request_approval("deploy", details=details)
+        if approval:
+            executed.append(True)
+        ctx.exit()
+
+    with Kernel() as kernel:
+        kernel.spawn("a", step)
+        kernel.step()
+        kernel.approve(kernel.approvals[0].id)
+        details["nested"][0]["value"] = after
+        report = kernel.step()
+        assert report.paused == ("a",)
+        assert executed == []
+        assert type(kernel.approvals[0].details["nested"][0]["value"]) is type(after)
+        kernel.approve(kernel.approvals[0].id)
+        kernel.step()
+        assert executed == [True]
+
+
+def test_json_number_and_key_order_remain_equivalent():
+    details = {"number": 1, "other": ["x"]}
+    executed = []
+
+    def step(ctx):
+        if ctx.request_approval("go", details=details):
+            executed.append(True)
+        ctx.exit()
+
+    with Kernel() as kernel:
+        kernel.spawn("a", step)
+        kernel.step()
+        kernel.approve(kernel.approvals[0].id)
+        details.clear()
+        details.update({"other": ["x"], "number": 1.0})
+        kernel.step()
+        assert kernel.approvals == ()
+        assert executed == [True]
+
+
 def test_several_gates_in_one_step_and_a_changed_request_is_asked_again():
     target = ["staging"]
     done = []

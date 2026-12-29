@@ -238,11 +238,13 @@ class Checkpointer:
 
     def save(self, kernel: "Kernel") -> None:
         """Save ``kernel`` now. It must be between ticks."""
-        tick = kernel.tick
         with self._lock:
+            tick = kernel.tick
             try:
+                snapshot = kernel.snapshot()
+                tick = snapshot.tick
                 self._check_order(tick)
-                text = kernel.snapshot().to_json(key=self._signing_key, key_id=self._key_id)
+                text = snapshot.to_json(key=self._signing_key, key_id=self._key_id)
                 self.store.save(tick, text.encode("utf-8"))
             except CheckpointError:
                 raise

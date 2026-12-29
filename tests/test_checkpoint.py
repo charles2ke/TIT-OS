@@ -174,6 +174,39 @@ def test_a_checkpoint_on_demand_keeps_mail_sent_between_ticks(new_store):
         Kernel().checkpoint()
 
 
+def test_save_uses_the_captured_snapshot_tick(new_store, monkeypatch):
+    store = new_store()
+    checkpointer = Checkpointer(store)
+    kernel = Kernel()
+    snapshot = kernel.snapshot
+
+    def advance_then_snapshot():
+        kernel.step()
+        return snapshot()
+
+    monkeypatch.setattr(kernel, "snapshot", advance_then_snapshot)
+    checkpointer.save(kernel)
+
+    assert store.ticks() == (1,)
+    assert checkpointer.load().tick == 1
+
+
+def test_save_checks_order_against_the_captured_snapshot_tick(new_store, monkeypatch):
+    store = new_store()
+    checkpointer = Checkpointer(store)
+    kernel = Kernel()
+    older = kernel.snapshot()
+    kernel.step()
+    checkpointer.save(kernel)
+    saved = store.load(1)
+
+    monkeypatch.setattr(kernel, "snapshot", lambda: older)
+    with pytest.raises(CheckpointError, match="tick 0 is before the last checkpoint"):
+        checkpointer.save(kernel)
+    assert store.ticks() == (1,)
+    assert store.load(1) == saved
+
+
 @pytest.mark.parametrize("manual", [False, True])
 def test_automatic_checkpoint_waits_for_abandoned_work_then_saves(new_store, manual, caplog):
     release = threading.Event()

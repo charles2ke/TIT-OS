@@ -104,6 +104,21 @@ class _ApprovalPause(BaseException):
         self.request = request
 
 
+def _same_json(left: Any, right: Any) -> bool:
+    """Compare normalized JSON without treating booleans as numbers."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same_json(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_json(a, b) for a, b in zip(left, right)
+        )
+    return left == right
+
+
 def _make_request(
     agent: str, key: str, summary: str, details: Mapping[str, Any] | None, tick: int
 ) -> Approval:

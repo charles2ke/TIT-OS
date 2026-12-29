@@ -24,7 +24,7 @@ from .agent import (
     StepTimeout,
     _StepGuard,
 )
-from .approvals import DENIED, GRANTED, Approval, _ApprovalPause
+from .approvals import DENIED, GRANTED, Approval, _ApprovalPause, _same_json
 from .backends import AsyncBackend, ExecutionBackend, SerialBackend, ThreadBackend
 from .bus import DeadLetter, MailboxFull, MailboxOverflow, MessageBus, _Outbox
 from .checkpoint import SnapshotBusyError
@@ -489,10 +489,10 @@ class Kernel:
         """The decision made on ``request``, or end the step to wait for one."""
         with self._lock:
             for held in self._approvals.get(request.agent, ()):
-                if (held.key, held.summary, held.details) == (
-                    request.key,
-                    request.summary,
-                    request.details,
+                if (
+                    held.key == request.key
+                    and held.summary == request.summary
+                    and _same_json(held.details, request.details)
                 ):
                     return held._copy()
         raise _ApprovalPause(request)
