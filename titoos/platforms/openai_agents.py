@@ -49,8 +49,9 @@ class OpenAIAgentsAdapter(PlatformAdapter):
 
     def to_platform(self, turn: PlatformTurn) -> list[Any]:
         payloads = turn.payloads or (() if turn.seed is None else (turn.seed,))
+        history = self._history.get(turn.agent, ()) if self.remember else ()
         return [
-            *self._history.get(turn.agent, ()),
+            *history,
             *({"role": "user", "content": _content(payload)} for payload in payloads),
         ]
 
@@ -83,13 +84,10 @@ class OpenAIAgentsAdapter(PlatformAdapter):
         return (Outbound(payload=dump(mode="json") if callable(dump) else output),)
 
     def usage(self, result: Any, turn: PlatformTurn) -> Iterable[tuple[str, Usage]]:
-        usage = result.context_wrapper.usage
-        if usage.requests:
-            model = getattr(result.last_agent, "model", None)
-            yield (
-                str(getattr(model, "model", None) or model or "default"),
-                Usage(usage.requests, usage.input_tokens, usage.output_tokens),
-            )
+        usage = getattr(getattr(result, "context_wrapper", None), "usage", None)
+        if usage is not None and getattr(usage, "requests", 0):
+            name = _participating_model_name(self.sdk_agent, result)
+            yield name, Usage(usage.requests, usage.input_tokens, usage.output_tokens)
 
     def save_state(self) -> dict[str, Any]:
         return {"history": {agent: list(items) for agent, items in self._history.items()}}
@@ -107,3 +105,34 @@ def _content(payload: Any) -> str:
         return json.dumps(payload)
     except (TypeError, ValueError):
         return str(payload)
+
+
+def _model_name(agent_or_model: Any) -> str | None:
+    if agent_or_model is None:
+        return "default"
+    if isinstance(agent_or_model, str):
+        text = agent_or_model.strip()
+        return text or "default"
+    name = getattr(agent_or_model, "model", None)
+    if name is None:
+        return "default"
+    name = getattr(name, "model", None) or name
+    text = str(name).strip()
+    return text or "default"
+
+
+def _participating_model_name(initial_agent: Any, result: Any) -> str:
+    names: set[str] = set()
+    initial = _model_name(initial_agent)
+    if initial:
+        names.add(initial)
+    for item in getattr(result, "new_items", ()) or ():
+        agent = getattr(item, "agent", None)
+        name = _model_name(agent)
+        if name:
+            names.add(name)
+    last_agent = getattr(result, "last_agent", None)
+    name = _model_name(last_agent)
+    if name:
+        names.add(name)
+    return "+".join(sorted(names)) if names else "default"

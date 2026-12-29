@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -224,7 +225,7 @@ def test_openai_interrupted_run_records_usage_without_saving_history(monkeypatch
         "titoos.platforms.openai_agents.require",
         lambda *args, **kwargs: SimpleNamespace(Runner=runner),
     )
-    adapter = OpenAIAgentsAdapter(object())
+    adapter = OpenAIAgentsAdapter(SimpleNamespace(model="fake-model"))
     adapter._history["assistant"] = ["previous"]
     kernel = Kernel()
     kernel.register(adapter.agent("assistant", seed="start"))
@@ -233,6 +234,97 @@ def test_openai_interrupted_run_records_usage_without_saving_history(monkeypatch
     assert kernel.usage["assistant"]["fake-model"] == Usage(1, 3, 2)
     assert adapter.save_state() == {"history": {"assistant": ["previous"]}}
 
+
+def test_openai_remember_false_discards_restored_history(monkeypatch):
+    from titoos.platforms.openai_agents import OpenAIAgentsAdapter
+    from titoos.platforms.base import PlatformTurn
+
+    monkeypatch.setattr(
+        "titoos.platforms.openai_agents.require",
+        lambda *args, **kwargs: SimpleNamespace(Runner=object()),
+    )
+    adapter = OpenAIAgentsAdapter(object(), remember=False)
+    adapter.load_state({"history": {"assistant": ["old", "conversation"]}})
+    assert adapter.to_platform(
+        PlatformTurn(agent="assistant", tick=1, seed="hello")
+    ) == [{"role": "user", "content": "hello"}]
+
+    adapter.remember = True
+    assert adapter.to_platform(
+        PlatformTurn(agent="assistant", tick=2, seed="again")
+    ) == [
+        "old",
+        "conversation",
+        {"role": "user", "content": "again"},
+    ]
+
+
+def test_openai_usage_uses_run_totals_with_deterministic_participants(monkeypatch):
+    from types import SimpleNamespace
+
+    from titoos.platforms.openai_agents import OpenAIAgentsAdapter
+
+    monkeypatch.setattr(
+        "titoos.platforms.openai_agents.require",
+        lambda *args, **kwargs: SimpleNamespace(Runner=object()),
+    )
+    adapter = OpenAIAgentsAdapter(SimpleNamespace(model="model-b"))
+    result = SimpleNamespace(
+        context_wrapper=SimpleNamespace(
+            usage=SimpleNamespace(requests=2, input_tokens=6, output_tokens=4)
+        ),
+        new_items=[
+            SimpleNamespace(agent=SimpleNamespace(model="model-c")),
+        ],
+        last_agent=SimpleNamespace(model="model-a"),
+    )
+    assert dict(adapter.usage(result, None)) == {
+        "model-a+model-b+model-c": Usage(2, 6, 4),
+    }
+
+
+def test_openai_usage_labels_unknown_models_as_default(monkeypatch):
+    from types import SimpleNamespace
+
+    from titoos.platforms.openai_agents import OpenAIAgentsAdapter
+
+    monkeypatch.setattr(
+        "titoos.platforms.openai_agents.require",
+        lambda *args, **kwargs: SimpleNamespace(Runner=object()),
+    )
+    adapter = OpenAIAgentsAdapter(object())
+    result = SimpleNamespace(
+        context_wrapper=SimpleNamespace(
+            usage=SimpleNamespace(requests=1, input_tokens=3, output_tokens=2)
+        ),
+    )
+    assert dict(adapter.usage(result, None)) == {
+        "default": Usage(1, 3, 2),
+    }
+
+
+def test_openai_usage_includes_default_with_named_participants(monkeypatch):
+    from types import SimpleNamespace
+
+    from titoos.platforms.openai_agents import OpenAIAgentsAdapter
+
+    monkeypatch.setattr(
+        "titoos.platforms.openai_agents.require",
+        lambda *args, **kwargs: SimpleNamespace(Runner=object()),
+    )
+    adapter = OpenAIAgentsAdapter(SimpleNamespace(model=None))
+    result = SimpleNamespace(
+        context_wrapper=SimpleNamespace(
+            usage=SimpleNamespace(requests=2, input_tokens=5, output_tokens=3)
+        ),
+        new_items=[
+            SimpleNamespace(agent=SimpleNamespace(model="model-a")),
+        ],
+        last_agent=SimpleNamespace(model=None),
+    )
+    assert dict(adapter.usage(result, None)) == {
+        "default+model-a": Usage(2, 5, 3),
+    }
 
 # --- CrewAI ----------------------------------------------------------------
 

@@ -35,6 +35,10 @@ class CheckpointError(RuntimeError):
     """A checkpoint could not be saved."""
 
 
+class SnapshotBusyError(RuntimeError):
+    """The kernel cannot snapshot while agent work is still active."""
+
+
 class CheckpointStore:
     """Where checkpoints are kept. Subclasses implement every method but :meth:`close`.
 
@@ -165,8 +169,11 @@ class Checkpointer:
     that is unsigned or altered. ``key`` may be a key ring; ``key_id`` picks
     the key that signs.
 
-    A checkpoint that cannot be saved raises :class:`CheckpointError` out of
-    the tick, which itself is complete: calling ``run()`` again carries on.
+    A store error raises :class:`CheckpointError` out of the tick, which itself
+    is complete: calling ``run()`` again carries on.
+    Automatic saves wait until timed-out abandoned work has stopped; a deferred
+    save is retried at the next safe automatic checkpoint boundary.
+    :attr:`checkpoint_deferred` reports when that retry is still pending.
     The kernel never closes the store; its owner does.
     """
 
@@ -198,6 +205,7 @@ class Checkpointer:
         #: Tick of the last checkpoint this object saved or resumed from.
         self._last: int | None = None
         self._store_checked = False
+        self._deferred = False
 
     def load(self, tick: int | None = None) -> Snapshot | None:
         """The checkpoint of ``tick``, or the newest; ``None`` if the store is empty.
@@ -217,6 +225,12 @@ class Checkpointer:
             )
         return snapshot
 
+    @property
+    def checkpoint_deferred(self) -> bool:
+        """Whether an automatic checkpoint is pending; any successful save clears it."""
+        with self._lock:
+            return self._deferred
+
     def save(self, kernel: "Kernel") -> None:
         """Save ``kernel`` now. It must be between ticks."""
         tick = kernel.tick
@@ -230,6 +244,7 @@ class Checkpointer:
             except Exception as exc:
                 raise CheckpointError(f"could not save a checkpoint of tick {tick}: {exc}") from exc
             self._last = tick
+            self._deferred = False
 
     def _check_order(self, tick: int) -> None:
         # The newest tick is what a restart resumes from, so a kernel started
@@ -266,8 +281,21 @@ class Checkpointer:
                 )
 
     def _after_tick(self, kernel: "Kernel") -> None:
-        if kernel.tick % self.every == 0:
-            self.save(kernel)
+        self._automatic_save(kernel, kernel.tick % self.every == 0)
 
     def _after_run(self, kernel: "Kernel") -> None:
-        self.save(kernel)
+        self._automatic_save(kernel, True)
+
+    def _automatic_save(self, kernel: "Kernel", due: bool) -> None:
+        with self._lock:
+            deferred = self._deferred
+        if not due and not deferred:
+            return
+        try:
+            self.save(kernel)
+        except CheckpointError as exc:
+            if not isinstance(exc.__cause__, SnapshotBusyError):
+                raise
+            with self._lock:
+                self._deferred = True
+            return

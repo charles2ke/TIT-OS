@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import textwrap
 
 import pytest
@@ -143,6 +144,64 @@ def test_a_checkpoint_on_demand_keeps_mail_sent_between_ticks(new_store):
     assert [m.payload for m in resume(store).bus.receive("a")] == ["hello"]
     with pytest.raises(RuntimeError):
         Kernel().checkpoint()
+
+
+@pytest.mark.parametrize("manual", [False, True])
+def test_automatic_checkpoint_waits_for_abandoned_work_then_saves(new_store, manual):
+    release = threading.Event()
+
+    class Stuck(Agent):
+        step_timeout = 0.05
+
+        def step(self, ctx):
+            release.wait(5)
+
+    store = new_store()
+    checkpointer = Checkpointer(store, every=2)
+    kernel = Kernel(checkpoint=checkpointer)
+    agent = kernel.register(Stuck("a"))
+    other = kernel.register(Counter("other"))
+
+    try:
+        kernel.step()
+        kernel.step()
+        assert other.count == 2
+        assert store.ticks() == ()
+        assert checkpointer.checkpoint_deferred
+        kernel.run(0)
+        assert store.ticks() == ()
+        assert checkpointer.checkpoint_deferred
+
+        release.set()
+        agent._abandoned.join(5)
+        assert not agent._abandoned.is_alive()
+
+        if manual:
+            kernel.checkpoint()
+        else:
+            kernel.step()
+        assert checkpointer.load().tick == (2 if manual else 3)
+        assert not checkpointer.checkpoint_deferred
+    finally:
+        release.set()
+        if agent._abandoned is not None:
+            agent._abandoned.join(5)
+
+
+def test_save_state_error_is_not_mistaken_for_a_busy_snapshot(new_store):
+    class Broken(Agent):
+        def step(self, ctx):
+            pass
+
+        def save_state(self):
+            raise RuntimeError("cannot snapshot while agents are running: a")
+
+    checkpointer = Checkpointer(new_store())
+    kernel = Kernel(checkpoint=checkpointer)
+    kernel.register(Broken("a"))
+    with pytest.raises(CheckpointError, match="cannot snapshot"):
+        kernel.run(1)
+    assert not checkpointer.checkpoint_deferred
 
 
 @pytest.mark.parametrize("key", [KEY, {"old": b"o" * 32, "new": KEY}])

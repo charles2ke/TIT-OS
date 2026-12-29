@@ -535,7 +535,8 @@ class Worker(Agent):
   background, cut off from the kernel: from then on it can no longer send,
   spawn or call through its context, though usage it records still counts. A
   restarted agent first waits for that step to return, for up to
-  `step_timeout`, and fails again if it does not. Under `AsyncBackend` the step is cancelled, but
+  `step_timeout`, and fails again if it does not. A new step then receives its
+  own full timeout. Under `AsyncBackend` the step is cancelled, but
   a coroutine that blocks the event loop cannot be timed out. `CudaBackend`
   rejects agents with a step timeout, since abandoned GPU work could outlive
   the tick barrier.
@@ -687,6 +688,9 @@ kernel.run()
 - `every=N` saves after every Nth tick, and also when `run()` stops. Messages
   posted and approvals decided between ticks are saved with the next
   checkpoint; call `kernel.checkpoint()` to save them at once.
+- If a timed-out step is still running, automatic saves are deferred until the
+  next safe checkpoint boundary. `checkpointer.checkpoint_deferred` reports
+  this durability gap; an explicit `kernel.checkpoint()` still raises.
 - Stores keep the last 5 checkpoints (`keep=`, or `None` for all). A
   checkpoint that fails verification raises `SnapshotIntegrityError`; an older
   one is never used in its place.
@@ -1037,6 +1041,8 @@ kernel.register(create_platform("langgraph", graph, name="planner").agent("plann
   `PlatformError`: use [`ctx.request_approval`](#human-approval) in a kernel
   agent instead.
 - All three record token counts as [model usage](#model-usage), but not cost.
+- OpenAI Agents reports run-wide totals under the combined names of the models
+  participating in the run; it does not allocate those totals per model.
 - LangGraph and OpenAI Agents take `is_async=True`, for `AsyncBackend`.
 - A turn that fails and is restarted is sent to the framework again, so a
   framework that keeps its own memory may see the same message twice.

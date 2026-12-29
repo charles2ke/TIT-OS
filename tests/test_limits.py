@@ -281,6 +281,103 @@ def test_a_restarted_agent_never_overlaps_its_abandoned_step(backend):
         assert agent.state is AgentState.DONE
 
 
+def test_restarted_step_gets_a_fresh_timeout_budget_after_waiting_for_abandoned_thread():
+    release = threading.Event()
+    calls = []
+
+    def step(ctx):
+        calls.append(ctx.tick)
+        if ctx.tick == 1:
+            release.wait(5)
+            return
+        time.sleep(0.25)
+        ctx.exit()
+
+    with Kernel() as kernel:
+        agent = kernel.spawn("a", step)
+        agent.step_timeout = 0.4
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        assert kernel.step().restarted == ("a",)
+        release_timer = threading.Timer(0.25, release.set)
+        release_timer.start()
+        try:
+            assert kernel.step().failed == ()
+            assert calls == [1, 2]
+            assert agent.state is AgentState.DONE
+        finally:
+            release.set()
+            release_timer.join(1)
+            if isinstance(agent._abandoned, threading.Thread):
+                agent._abandoned.join(5)
+
+
+def test_restarted_coroutine_gets_a_fresh_timeout_budget_after_waiting_for_abandoned_task():
+    release = threading.Event()
+    calls = []
+
+    class Slow(Agent):
+        async def step(self, ctx):
+            calls.append(ctx.tick)
+            if ctx.tick == 1:
+                while not release.is_set():
+                    try:
+                        await asyncio.sleep(0.01)
+                    except asyncio.CancelledError:
+                        continue
+            else:
+                await asyncio.sleep(0.25)
+                ctx.exit()
+
+    with Kernel(backend=AsyncBackend()) as kernel:
+        agent = kernel.register(Slow("a"))
+        agent.step_timeout = 0.4
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        assert kernel.step().restarted == ("a",)
+        release_timer = threading.Timer(0.25, release.set)
+        release_timer.start()
+        try:
+            assert kernel.step().failed == ()
+            assert calls == [1, 2]
+            assert agent.state is AgentState.DONE
+        finally:
+            release.set()
+            release_timer.join(1)
+
+
+def test_async_backend_sync_step_gets_fresh_budget_after_abandoned_thread():
+    release = threading.Event()
+    calls = []
+
+    def step(ctx):
+        calls.append(ctx.tick)
+        if ctx.tick == 1:
+            release.wait(5)
+            return None
+
+        async def work():
+            await asyncio.sleep(0.25)
+            ctx.exit()
+
+        return work()
+
+    with Kernel(backend=AsyncBackend()) as kernel:
+        agent = kernel.spawn("a", step)
+        agent.step_timeout = 0.4
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        assert kernel.step().restarted == ("a",)
+        release_timer = threading.Timer(0.25, release.set)
+        release_timer.start()
+        try:
+            assert kernel.step().failed == ()
+            assert calls == [1, 2]
+            assert agent.state is AgentState.DONE
+        finally:
+            release.set()
+            release_timer.join(1)
+            if isinstance(agent._abandoned, threading.Thread):
+                agent._abandoned.join(5)
+
+
 def test_snapshot_refuses_to_save_a_still_running_timed_out_agent():
     release = threading.Event()
     saved = []

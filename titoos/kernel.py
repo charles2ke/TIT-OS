@@ -27,6 +27,7 @@ from .agent import (
 from .approvals import DENIED, GRANTED, Approval, _ApprovalPause
 from .backends import AsyncBackend, ExecutionBackend, SerialBackend, ThreadBackend
 from .bus import DeadLetter, MailboxFull, MailboxOverflow, MessageBus, _Outbox
+from .checkpoint import SnapshotBusyError
 from .integrations import Integration, IntegrationRegistry
 from .message import BROADCAST, Message, _make_message
 from .metrics import _KernelInstruments
@@ -464,11 +465,9 @@ class Kernel:
             mail = received[name]
             self.bus.requeue(name, mail)
             with self._lock:
-                if name not in self._agents:
+                agent = self._agents.get(name)
+                if agent is None:
                     continue
-                held = self._approvals.setdefault(name, [])
-                held[:] = [approval for approval in held if approval.key != request.key]
-                held.append(replace(request, mail=len(mail)))
             if audit is not None:
                 audit.record(
                     "approval.requested",
@@ -477,6 +476,12 @@ class Kernel:
                     tick=request.tick,
                     approval=request.id,
                 )
+            with self._lock:
+                if self._agents.get(name) is not agent:
+                    continue
+                held = self._approvals.setdefault(name, [])
+                held[:] = [approval for approval in held if approval.key != request.key]
+                held.append(replace(request, mail=len(mail)))
 
     def _record_usage(self, agent: str, model: str, usage: Usage) -> None:
         if not isinstance(model, str) or not model:
@@ -666,13 +671,13 @@ class Kernel:
         A plain daemon thread rather than a pool: a pool would wait for the
         abandoned step when the interpreter exits.
         """
-        deadline = monotonic() + timeout
         previous = agent._abandoned
         if isinstance(previous, threading.Thread):
             previous.join(timeout)
             if previous.is_alive():
                 raise StepTimeout(_still_running(agent, timeout))
             agent._abandoned = None
+        deadline = monotonic() + timeout
         guard = ctx._guard = _StepGuard(_timed_out(agent, timeout))
         finished = threading.Event()
         result: Any = None
@@ -709,14 +714,19 @@ class Kernel:
 
     async def _step_limited_async(self, agent: Agent, ctx: Context, timeout: float) -> None:
         """Await a step on the event loop, giving up after ``timeout`` seconds."""
-        deadline = monotonic() + timeout
         previous = agent._abandoned
-        if isinstance(previous, asyncio.Task):
+        if isinstance(previous, threading.Thread):
+            await asyncio.to_thread(previous.join, timeout)
+            if previous.is_alive():
+                raise StepTimeout(_still_running(agent, timeout))
+            agent._abandoned = None
+        elif isinstance(previous, asyncio.Task):
             if not previous.done():
                 await asyncio.wait({previous}, timeout=timeout)
                 if not previous.done():
                     raise StepTimeout(_still_running(agent, timeout))
             agent._abandoned = None
+        deadline = monotonic() + timeout
         if self.backend._is_async_agent(agent):
             ctx._guard = _StepGuard(_timed_out(agent, timeout))
             result = agent.step(ctx)
@@ -1028,7 +1038,7 @@ class Kernel:
         """
         with self._lock:
             running = [a.name for a in self._agents.values() if a.state is AgentState.RUNNING]
-            running.extend(
+            abandoned = [
                 a.name
                 for a in self._agents.values()
                 if (
@@ -1036,11 +1046,16 @@ class Kernel:
                 ) or (
                     isinstance(a._abandoned, asyncio.Task) and not a._abandoned.done()
                 )
-            )
+            ]
             if running:
                 raise RuntimeError(
                     "cannot snapshot while agents are running: "
-                    f"{', '.join(sorted(set(running)))}"
+                    f"{', '.join(sorted(running))}"
+                )
+            if abandoned:
+                raise SnapshotBusyError(
+                    "cannot snapshot while agents are running: "
+                    f"{', '.join(sorted(abandoned))}"
                 )
             records = tuple(
                 AgentRecord(

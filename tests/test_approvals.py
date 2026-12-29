@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from titoos import (
@@ -259,6 +261,35 @@ def test_the_audit_trail_has_decision_and_approver_but_not_what_was_said():
     assert decided.details["approval"] == "8:deployer6:deploy@1"
     trail = str([e.to_dict() for e in audit.recent()])
     assert "secret" not in trail and "Deploy?" not in trail and "v2" not in trail
+
+
+def test_request_is_not_decidable_until_its_audit_event_is_recorded():
+    recording = threading.Event()
+    release = threading.Event()
+
+    class SlowAudit(AuditLog):
+        def record(self, action, **kwargs):
+            if action == "approval.requested":
+                recording.set()
+                assert release.wait(5)
+            return super().record(action, **kwargs)
+
+    audit = SlowAudit()
+    kernel = Kernel(audit=audit)
+    kernel.spawn("a", lambda ctx: ctx.request_approval("go"))
+    worker = threading.Thread(target=kernel.step)
+    worker.start()
+    try:
+        assert recording.wait(5)
+        assert kernel.approvals == ()
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    kernel.approve(kernel.approvals[0].id)
+    assert [event.action for event in audit.recent() if event.action.startswith("approval.")] == [
+        "approval.requested", "approval.decided"
+    ]
 
 
 def test_misuse_is_an_error():
