@@ -8,6 +8,7 @@ from titoos import (
     AsyncBackend,
     Kernel,
     SerialBackend,
+    StepTimeout,
     StopReason,
     ThreadBackend,
 )
@@ -235,6 +236,83 @@ def test_async_backend_refuses_reentrant_use():
         asyncio.run(main())
 
     kernel.shutdown()
+
+
+@pytest.mark.parametrize("unregister", [False, True])
+def test_cancelled_async_scheduler_tracks_and_revokes_surviving_step(unregister):
+    backend = AsyncBackend()
+    kernel = Kernel(backend=backend)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class CancellationResistant(Agent):
+        step_timeout = 10
+
+        async def step(self, ctx):
+            started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await release.wait()
+                ctx.spawn(SyncCounter("late", 1))
+
+    agent = kernel.register(CancellationResistant("worker"))
+
+    async def cancel_scheduler():
+        scheduler = asyncio.create_task(kernel._run_agent_async(agent, 1, []))
+        await started.wait()
+        scheduler.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await scheduler
+
+        abandoned = agent._abandoned
+        assert isinstance(abandoned, asyncio.Task)
+        assert agent.state is AgentState.READY
+        if unregister:
+            kernel.unregister("worker")
+        with pytest.raises(RuntimeError, match="cannot snapshot while agents are running"):
+            kernel.snapshot()
+
+        release.set()
+        with pytest.raises(StepTimeout):
+            await abandoned
+        with pytest.raises(KeyError):
+            kernel.get("late")
+
+    try:
+        backend._get_loop().run_until_complete(cancel_scheduler())
+        kernel.snapshot()
+    finally:
+        release.set()
+        kernel.shutdown()
+
+
+def test_empty_async_tick_progresses_abandoned_task_cleanup():
+    cleaned = asyncio.Event()
+
+    class TimedOutCleanup(Agent):
+        step_timeout = 0.01
+
+        async def step(self, ctx):
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.01)
+                cleaned.set()
+
+    with Kernel(backend=AsyncBackend()) as kernel:
+        agent = kernel.register(TimedOutCleanup("worker"))
+        assert kernel.step().failed == ("worker",)
+        abandoned = agent._abandoned
+        assert isinstance(abandoned, asyncio.Task)
+        assert not cleaned.is_set()
+        with pytest.raises(RuntimeError, match="cannot snapshot while agents are running"):
+            kernel.snapshot()
+
+        assert kernel.step().ran == ()
+        assert cleaned.is_set()
+        assert abandoned.done()
+        kernel.snapshot()
 
 
 def test_max_workers_still_selects_a_backend():

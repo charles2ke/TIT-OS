@@ -167,6 +167,99 @@ def test_unregistered_approval_is_not_published_after_audit():
     assert not kernel.approvals
     assert agent.state is AgentState.WAITING
     assert replacement.state is AgentState.READY
+    assert [
+        event.action
+        for event in kernel.audit.recent()
+        if event.action.startswith("approval.")
+    ] == [
+        "approval.requested",
+        "approval.decided",
+        "approval.decision_discarded",
+    ]
+
+
+def test_audit_callback_can_unregister_the_approval_without_deadlocking():
+    class UnregisteringSink(AuditSink):
+        def write(self, event):
+            if event.action == "approval.decided":
+                kernel.unregister("a")
+
+    kernel = Kernel(audit=AuditLog(UnregisteringSink()))
+    kernel.spawn("a", lambda ctx: ctx.request_approval("go"))
+    kernel.step()
+    request, = kernel.approvals
+    errors = []
+
+    def decide():
+        try:
+            kernel.approve(request.id)
+        except KeyError as error:
+            errors.append(error)
+
+    decision_thread = threading.Thread(target=decide, daemon=True)
+    decision_thread.start()
+    decision_thread.join(5)
+
+    assert not decision_thread.is_alive()
+    assert len(errors) == 1
+    assert kernel.approvals == ()
+    assert [
+        event.action
+        for event in kernel.audit.recent()
+        if event.action.startswith("approval.")
+    ] == [
+        "approval.requested",
+        "approval.decided",
+        "approval.decision_discarded",
+    ]
+
+
+def test_audit_lock_and_withdrawal_do_not_invert_the_decision_lock():
+    probe_entered = threading.Event()
+    decision_entered = threading.Event()
+    unregistered = threading.Event()
+
+    class UnregisteringSink(AuditSink):
+        def write(self, event):
+            if event.action == "probe":
+                probe_entered.set()
+                assert decision_entered.wait(5)
+                kernel.unregister("a")
+                unregistered.set()
+
+    class SignallingAudit(AuditLog):
+        def record(self, action, **kwargs):
+            if action == "approval.decided":
+                decision_entered.set()
+            return super().record(action, **kwargs)
+
+    kernel = Kernel(audit=SignallingAudit(UnregisteringSink()))
+    kernel.spawn("a", lambda ctx: ctx.request_approval("go"))
+    kernel.step()
+    request, = kernel.approvals
+    errors = []
+
+    def decide():
+        try:
+            kernel.approve(request.id)
+        except KeyError as error:
+            errors.append(error)
+
+    probe_thread = threading.Thread(
+        target=lambda: kernel.audit.record("probe", actor="test"), daemon=True
+    )
+    decision_thread = threading.Thread(target=decide, daemon=True)
+    probe_thread.start()
+    assert probe_entered.wait(5)
+    decision_thread.start()
+    probe_thread.join(5)
+    decision_thread.join(5)
+
+    assert not probe_thread.is_alive()
+    assert not decision_thread.is_alive()
+    assert unregistered.is_set()
+    assert len(errors) == 1
+    assert kernel.approvals == ()
 
 
 def test_approval_details_cannot_be_changed_through_public_results():

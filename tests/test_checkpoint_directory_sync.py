@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, Mock, call
 import pytest
 
 from titoos import CheckpointError, Checkpointer, FileCheckpointStore, Kernel
+from titoos import checkpoint
 from titoos import persistence
 
 
@@ -151,3 +152,68 @@ def test_non_posix_skips_directory_sync(file_store, monkeypatch):
     persistence.os.open.assert_not_called()
     persistence.os.fsync.assert_called_once_with(10)
     persistence.os.unlink.assert_called_once_with(file_store._path(1))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory syncing")
+def test_new_checkpoint_directory_syncs_all_ancestors(tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(checkpoint, "_fsync_directory", synced.append)
+    directory = tmp_path / "one" / "two" / "checkpoints"
+
+    FileCheckpointStore(directory)
+
+    expected = []
+    parent = directory.resolve().parent
+    while True:
+        expected.append(str(parent))
+        ancestor = parent.parent
+        if ancestor == parent:
+            break
+        parent = ancestor
+    assert synced == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory syncing")
+def test_parent_sync_failure_is_retried_for_existing_nested_directories(tmp_path, monkeypatch):
+    directory = tmp_path / "one" / "two" / "checkpoints"
+    first_attempt = []
+
+    def fail_first_sync(path):
+        first_attempt.append(path)
+        raise OSError(errno.EIO, "parent directory sync failed")
+
+    monkeypatch.setattr(checkpoint, "_fsync_directory", fail_first_sync)
+    with pytest.raises(OSError) as exc:
+        FileCheckpointStore(directory)
+    assert exc.value.errno == errno.EIO
+    assert directory.is_dir()
+
+    retried = []
+    monkeypatch.setattr(checkpoint, "_fsync_directory", retried.append)
+    FileCheckpointStore(directory)
+
+    expected = []
+    parent = directory.resolve().parent
+    while True:
+        expected.append(str(parent))
+        ancestor = parent.parent
+        if ancestor == parent:
+            break
+        parent = ancestor
+    assert first_attempt == [expected[0]]
+    assert retried == expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+def test_parent_sync_resolves_symlink_before_dot_dot(tmp_path, monkeypatch):
+    (tmp_path / "real" / "target").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "target")
+    synced = []
+    monkeypatch.setattr(checkpoint, "_fsync_directory", synced.append)
+
+    store = FileCheckpointStore(f"{tmp_path}/link/../new")
+    store.save(1, b"data")
+
+    assert synced[0] == str(tmp_path / "real")
+    assert (tmp_path / "real" / "new" / "checkpoint-000000000001.json").read_bytes() == b"data"
+    assert not (tmp_path / "new").exists()

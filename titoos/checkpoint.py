@@ -25,7 +25,13 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from .audit import _key_bytes
-from .persistence import Snapshot, SnapshotIntegrityError, SnapshotKey, _write_atomically
+from .persistence import (
+    Snapshot,
+    SnapshotIntegrityError,
+    SnapshotKey,
+    _fsync_directory,
+    _write_atomically,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .kernel import Kernel
@@ -78,7 +84,9 @@ def _check_keep(keep: int | None) -> int | None:
 class FileCheckpointStore(CheckpointStore):
     """One JSON file per checkpoint in ``directory``, the newest ``keep`` of them.
 
-    Files are written atomically and readable by their owner only.
+    Files are written atomically and readable by their owner only. On POSIX,
+    ancestors of the resolved directory are synced at construction; errors
+    other than unsupported directory syncing propagate.
     """
 
     _NAME = re.compile(r"checkpoint-(\d+)\.json")
@@ -87,6 +95,13 @@ class FileCheckpointStore(CheckpointStore):
         self.keep = _check_keep(keep)
         self.directory = os.fspath(directory)
         os.makedirs(self.directory, mode=0o700, exist_ok=True)
+        parent = os.path.dirname(os.path.realpath(self.directory))
+        while True:
+            _fsync_directory(parent)
+            ancestor = os.path.dirname(parent)
+            if ancestor == parent:
+                break
+            parent = ancestor
 
     def _path(self, tick: int) -> str:
         return os.path.join(self.directory, f"checkpoint-{tick:012d}.json")

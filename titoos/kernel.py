@@ -170,7 +170,6 @@ class Kernel:
         #: the workers are done.
         self.shutdown_thread: threading.Thread | None = None
         self._lock = threading.RLock()
-        self._decision_lock = threading.Lock()
         #: The outbox of each agent scheduled in the tick being run, by name;
         #: ``None`` between ticks.
         self._outboxes: dict[str, _Outbox] | None = None
@@ -188,6 +187,7 @@ class Kernel:
         self._abandoned_work: dict[
             int, tuple[threading.Thread | asyncio.Task[Any], str]
         ] = {}
+        self._deciding_approvals: dict[str, object] = {}
 
     @property
     def tick(self) -> int:
@@ -452,17 +452,21 @@ class Kernel:
             raise ValueError("approver must be a non-empty string")
         if reason is not None and not isinstance(reason, str):
             raise TypeError("reason must be a string")
-        with self._decision_lock:
-            with self._lock:
-                for approval in self._pending_approvals():
-                    if approval.id == approval_id:
-                        break
-                else:
-                    raise KeyError(f"no approval {approval_id!r} is pending")
-                agent = self._agents[approval.agent]
-                tick = self._tick
-                decided = replace(approval, status=status, approver=approver, reason=reason)
-            audit = self.audit
+        with self._lock:
+            for approval in self._pending_approvals():
+                if approval.id == approval_id:
+                    break
+            else:
+                raise KeyError(f"no approval {approval_id!r} is pending")
+            if approval_id in self._deciding_approvals:
+                raise KeyError(f"approval {approval_id!r} already has a decision in progress")
+            agent = self._agents[approval.agent]
+            tick = self._tick
+            decided = replace(approval, status=status, approver=approver, reason=reason)
+            reservation = object()
+            self._deciding_approvals[approval_id] = reservation
+        audit = self.audit
+        try:
             if audit is not None:
                 audit.record(
                     "approval.decided",
@@ -473,16 +477,37 @@ class Kernel:
                     approval=approval.id,
                     key=approval.key,
                 )
+        except BaseException:
             with self._lock:
-                held = self._approvals.get(approval.agent)
-                if (
-                    self._agents.get(approval.agent) is not agent
-                    or not held
-                    or held[-1] is not approval
-                ):
-                    raise KeyError(f"no approval {approval_id!r} is pending")
+                if self._deciding_approvals.get(approval_id) is reservation:
+                    del self._deciding_approvals[approval_id]
+            raise
+        with self._lock:
+            if self._deciding_approvals.get(approval_id) is reservation:
+                del self._deciding_approvals[approval_id]
+            held = self._approvals.get(approval.agent)
+            if (
+                self._agents.get(approval.agent) is not agent
+                or not held
+                or held[-1] is not approval
+            ):
+                invalidated = True
+            else:
                 held[-1] = decided
                 agent.state = AgentState.READY
+                invalidated = False
+        if invalidated:
+            if audit is not None:
+                audit.record(
+                    "approval.decision_discarded",
+                    actor=approver,
+                    target=approval.agent,
+                    outcome="cancelled",
+                    tick=tick,
+                    approval=approval.id,
+                    key=approval.key,
+                )
+            raise KeyError(f"no approval {approval_id!r} is pending")
         return decided._copy()
 
     def _request_approval(self, request: Approval) -> Approval:
@@ -710,6 +735,10 @@ class Kernel:
                     await self._step_limited_async(agent, ctx, agent.step_timeout)
         except _ApprovalPause as pause:
             return self._pause(agent, pause.request)
+        except asyncio.CancelledError:
+            if agent.state is AgentState.RUNNING:
+                agent.state = AgentState.READY
+            raise
         except Exception as exc:  # noqa: BLE001 - a failing agent must not kill the OS
             return self._record_failure(agent, exc)
         if agent.state is AgentState.RUNNING:
@@ -834,7 +863,17 @@ class Kernel:
             # it may refuse to do.
             await asyncio.wait({task}, timeout=max(0.0, deadline - monotonic()))
         except asyncio.CancelledError:
-            task.cancel()
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+            else:
+                assert ctx._guard is not None
+                ctx._guard._finished = False  # a sync step that returned an awaitable
+                ctx._guard.revoke()
+                self._track_abandoned(agent, task)
+                task.cancel()
+                # Mark its exception as seen, so asyncio does not log it as lost.
+                task.add_done_callback(lambda done: done.cancelled() or done.exception())
             raise
         if task.done():
             task.result()

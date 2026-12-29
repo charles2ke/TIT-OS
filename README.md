@@ -702,6 +702,9 @@ kernel.run()
 - Stores keep the last 5 checkpoints (`keep=`, or `None` for all). A
   checkpoint that fails verification raises `SnapshotIntegrityError`; an older
   one is never used in its place.
+- On POSIX, `FileCheckpointStore` syncs all ancestors of its resolved directory
+  when opened. Directory sync errors propagate, including permission errors on
+  ancestors; filesystems that do not support directory syncing are best effort.
 - A new `Kernel(checkpoint=...)` refuses a store that already has checkpoints
   with `CheckpointError` at construction, before agents run. Give each kernel
   its own store.
@@ -1141,6 +1144,7 @@ audit.close()                       # the kernel never closes it
 | `agent.failed`, `agent.done` | A step raised (with whether the agent was restarted), or an agent finished. |
 | `integration.call` | Any integration call, with outcome `ok`, `error` or `denied`. |
 | `approval.requested`, `approval.decided` | An agent asked for approval; someone decided, with outcome `ok` or `denied`. The actor of a decision is the approver. |
+| `approval.decision_discarded` | A decision was audited, but the request was withdrawn or replaced before it could be applied. |
 | `message.dead_lettered` | A message could not be delivered, with the reason. |
 | `kernel.restored` | `Kernel.restore()` rebuilt a kernel: one event, not one per agent. |
 | `gui.step`, `gui.run`, `gui.send`, `gui.snapshot` | Someone used the dashboard; the actor is their token's name, or `anonymous` without sign-in. |

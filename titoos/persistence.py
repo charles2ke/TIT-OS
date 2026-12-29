@@ -308,7 +308,8 @@ def _verify(data: Mapping[str, Any], key: SnapshotKey) -> None:
 
 
 def _write_atomically(path: str, data: bytes) -> None:
-    directory = os.path.dirname(os.path.abspath(path))
+    directory = os.path.realpath(os.path.dirname(path) or os.curdir)
+    path = os.path.join(directory, os.path.basename(path))
     fd, temporary = tempfile.mkstemp(
         prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory
     )
@@ -323,6 +324,11 @@ def _write_atomically(path: str, data: bytes) -> None:
             os.unlink(temporary)
         raise
     # Make the rename itself durable where directory syncing is supported.
+    _fsync_directory(directory)
+
+
+def _fsync_directory(directory: str) -> None:
+    """Sync a directory where supported; unsupported syncs are best-effort."""
     if os.name == "posix":
         unsupported = {
             getattr(errno, name)

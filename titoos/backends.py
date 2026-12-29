@@ -22,6 +22,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 #: Attribute used to memoize an agent's async-ness.
 _ASYNC_CACHE_ATTR = "_titoos_is_async"
+_ABANDONED_TASK_PROGRESS_SECONDS = 0.05
 
 
 class Job(Protocol):
@@ -149,6 +150,31 @@ class AsyncBackend(ExecutionBackend):
 
     def run_tick(self, kernel, agents, inboxes, tick):
         if not agents:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                with kernel._lock:
+                    pending = [
+                        worker
+                        for worker, _ in kernel._abandoned_work.values()
+                        if isinstance(worker, asyncio.Task)
+                        and worker.get_loop() is loop
+                        and not worker.done()
+                    ]
+                if pending:
+                    async def progress_abandoned() -> None:
+                        await asyncio.wait(
+                            pending, timeout=_ABANDONED_TASK_PROGRESS_SECONDS
+                        )
+
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        loop.run_until_complete(progress_abandoned())
+                    else:
+                        raise RuntimeError(
+                            "AsyncBackend.run_tick() cannot be called from a running event "
+                            "loop; await Kernel.run_async() instead"
+                        )
             return []
 
         async def gather_all() -> list[bool]:
