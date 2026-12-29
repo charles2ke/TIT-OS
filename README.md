@@ -536,7 +536,9 @@ class Worker(Agent):
   spawn or call through its context, though usage it records still counts. A
   restarted agent first waits for that step to return, for up to
   `step_timeout`, and fails again if it does not. A new step then receives its
-  own full timeout. Under `AsyncBackend` the step is cancelled, but
+  own full timeout. If the timeout is cleared while the old step is still
+  active, the retry fails immediately rather than running concurrently.
+  Under `AsyncBackend` the step is cancelled, but
   a coroutine that blocks the event loop cannot be timed out. `CudaBackend`
   rejects agents with a step timeout, since abandoned GPU work could outlive
   the tick barrier.
@@ -690,7 +692,8 @@ kernel.run()
   checkpoint; call `kernel.checkpoint()` to save them at once.
 - If a timed-out step is still running, automatic saves are deferred until the
   next safe checkpoint boundary. `checkpointer.checkpoint_deferred` reports
-  this durability gap; an explicit `kernel.checkpoint()` still raises.
+  this durability gap and a warning is logged; an explicit
+  `kernel.checkpoint()` still raises.
 - Stores keep the last 5 checkpoints (`keep=`, or `None` for all). A
   checkpoint that fails verification raises `SnapshotIntegrityError`; an older
   one is never used in its place.
@@ -985,7 +988,9 @@ Anything the SDK raises is normalised into `PlatformError` — a subclass of
 exactly as they do for any other agent. `save_state()`/`load_state()` on the
 adapter map onto the platform's conversation state where it has one; the
 default saves nothing rather than restoring into a subtly different
-conversation.
+conversation. Adapters shared by multiple agents can override
+`save_agent_state(name)` and `load_agent_state(name, data)` to save each
+agent's state separately; by default these delegate to the adapter-wide hooks.
 
 ### Async SDKs
 

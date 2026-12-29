@@ -281,6 +281,112 @@ def test_a_restarted_agent_never_overlaps_its_abandoned_step(backend):
         assert agent.state is AgentState.DONE
 
 
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_clearing_timeout_does_not_overlap_an_abandoned_thread(backend):
+    release = threading.Event()
+    second_done = threading.Event()
+    calls = []
+    reports = []
+
+    def step(ctx):
+        calls.append(ctx.tick)
+        if ctx.tick == 1:
+            release.wait(5)
+        else:
+            ctx.exit()
+
+    kernel = Kernel(backend=backend())
+    agent = kernel.spawn("a", step)
+    agent.step_timeout = 0.05
+    agent.restart_policy = RestartPolicy.ON_FAILURE
+    worker = None
+    try:
+        assert kernel.step().restarted == ("a",)
+        abandoned = agent._abandoned
+        agent.step_timeout = None
+
+        def tick():
+            try:
+                reports.append(kernel.step())
+            finally:
+                second_done.set()
+
+        worker = threading.Thread(target=tick)
+        worker.start()
+        assert second_done.wait(1), "retry blocked on abandoned work"
+        worker.join()
+        assert reports[0].failed == reports[0].restarted == ("a",)
+        assert isinstance(kernel.errors[-1][1], StepTimeout)
+        assert calls == [1]
+        release.set()
+        abandoned.join(5)
+        assert not abandoned.is_alive()
+        assert kernel.step().ran == ("a",)
+        assert calls == [1, 3]
+        assert agent.state is AgentState.DONE
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(5)
+        if isinstance(agent._abandoned, threading.Thread):
+            agent._abandoned.join(5)
+        kernel.shutdown()
+
+
+def test_clearing_timeout_does_not_overlap_an_abandoned_task():
+    release = threading.Event()
+    second_done = threading.Event()
+    calls = []
+    reports = []
+
+    class Stubborn(Agent):
+        async def step(self, ctx):
+            calls.append(ctx.tick)
+            if ctx.tick == 1:
+                while not release.is_set():
+                    try:
+                        await asyncio.sleep(0.01)
+                    except asyncio.CancelledError:
+                        pass
+            else:
+                ctx.exit()
+
+    backend = AsyncBackend()
+    kernel = Kernel(backend=backend)
+    agent = kernel.register(Stubborn("a"))
+    agent.step_timeout = 0.05
+    agent.restart_policy = RestartPolicy.ON_FAILURE
+    worker = None
+    try:
+        assert kernel.step().restarted == ("a",)
+        abandoned = agent._abandoned
+        agent.step_timeout = None
+
+        def tick():
+            try:
+                reports.append(kernel.step())
+            finally:
+                second_done.set()
+
+        worker = threading.Thread(target=tick)
+        worker.start()
+        assert second_done.wait(1), "retry blocked on abandoned work"
+        worker.join()
+        assert reports[0].failed == reports[0].restarted == ("a",)
+        assert isinstance(kernel.errors[-1][1], StepTimeout)
+        assert calls == [1]
+        release.set()
+        backend._get_loop().run_until_complete(abandoned)
+        assert kernel.step().ran == ("a",)
+        assert calls == [1, 3]
+        assert agent.state is AgentState.DONE
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(5)
+        kernel.shutdown()
+
+
 def test_restarted_step_gets_a_fresh_timeout_budget_after_waiting_for_abandoned_thread():
     release = threading.Event()
     calls = []

@@ -617,6 +617,7 @@ class Kernel:
         try:
             with self._step_span(agent, tick):
                 if agent.step_timeout is None:
+                    _check_abandoned(agent)
                     agent.step(ctx)
                 else:
                     self._step_limited(agent, ctx, agent.step_timeout, scope)
@@ -635,6 +636,7 @@ class Kernel:
         try:
             with self._step_span(agent, tick):
                 if agent.step_timeout is None:
+                    _check_abandoned(agent)
                     result = agent.step(ctx)
                     if inspect.isawaitable(result):
                         await result
@@ -1352,6 +1354,20 @@ _KERNEL_STEP = Kernel.step
 
 def _timed_out(agent: Agent, timeout: float) -> str:
     return f"agent {agent.name!r} exceeded its step_timeout of {timeout:g} s"
+
+
+def _check_abandoned(agent: Agent) -> None:
+    previous = agent._abandoned
+    if (
+        isinstance(previous, threading.Thread) and previous.is_alive()
+    ) or (
+        isinstance(previous, asyncio.Task) and not previous.done()
+    ):
+        raise StepTimeout(
+            f"agent {agent.name!r} could not step: "
+            "an earlier step that timed out is still running"
+        )
+    agent._abandoned = None
 
 
 def _still_running(agent: Agent, timeout: float) -> str:

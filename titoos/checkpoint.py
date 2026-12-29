@@ -17,6 +17,7 @@ installed. For anything else, such as Postgres or Redis, subclass
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import re
 import sqlite3
@@ -29,6 +30,9 @@ from .persistence import Snapshot, SnapshotIntegrityError, SnapshotKey, _write_a
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .kernel import Kernel
+
+
+_logger = logging.getLogger(__name__)
 
 
 class CheckpointError(RuntimeError):
@@ -297,5 +301,11 @@ class Checkpointer:
             if not isinstance(exc.__cause__, SnapshotBusyError):
                 raise
             with self._lock:
+                was_deferred = self._deferred
                 self._deferred = True
+            if not was_deferred:
+                _logger.warning(
+                    "Automatic checkpoint deferred: timed-out agent work is still active; "
+                    "recent changes are not durable"
+                )
             return

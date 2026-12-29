@@ -147,7 +147,7 @@ def test_a_checkpoint_on_demand_keeps_mail_sent_between_ticks(new_store):
 
 
 @pytest.mark.parametrize("manual", [False, True])
-def test_automatic_checkpoint_waits_for_abandoned_work_then_saves(new_store, manual):
+def test_automatic_checkpoint_waits_for_abandoned_work_then_saves(new_store, manual, caplog):
     release = threading.Event()
 
     class Stuck(Agent):
@@ -171,6 +171,9 @@ def test_automatic_checkpoint_waits_for_abandoned_work_then_saves(new_store, man
         kernel.run(0)
         assert store.ticks() == ()
         assert checkpointer.checkpoint_deferred
+        warnings = [record for record in caplog.records if record.name == "titoos.checkpoint"]
+        assert len(warnings) == 1
+        assert "recent changes are not durable" in warnings[0].message
 
         release.set()
         agent._abandoned.join(5)

@@ -277,6 +277,19 @@ class PlatformAdapter:
     def load_state(self, data: dict[str, Any]) -> None:
         """Restore the state previously returned by :meth:`save_state`."""
 
+    def save_agent_state(self, agent: str) -> dict[str, Any]:
+        """Return state for one kernel agent.
+
+        Adapters with state shared across multiple kernel agents can override
+        this hook to keep each agent's snapshot record scoped to its own data.
+        The default preserves the original adapter-wide snapshot contract.
+        """
+        return self.save_state()
+
+    def load_agent_state(self, agent: str, data: dict[str, Any]) -> None:
+        """Restore one agent's state, defaulting to the adapter-wide contract."""
+        self.load_state(data)
+
     def close(self) -> None:
         """Release any resources held, e.g. a session or a subprocess."""
 
@@ -469,13 +482,13 @@ class PlatformAgent(Agent):
         return {
             "turns": self.turns,
             "seeded": self._seeded,
-            "platform": self.adapter.save_state(),
+            "platform": self.adapter.save_agent_state(self.name),
         }
 
     def load_state(self, data: dict[str, Any]) -> None:
         self.turns = int(data.get("turns", 0))
         self._seeded = bool(data.get("seeded", self.seed is None))
-        self.adapter.load_state(dict(data.get("platform") or {}))
+        self.adapter.load_agent_state(self.name, dict(data.get("platform") or {}))
 
 
 class AsyncPlatformAgent(PlatformAgent):

@@ -10,9 +10,12 @@ import threading
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Callable, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from .message import BROADCAST, Message, _make_message
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .agent import _StepGuard
 
 #: Stands for the mailbox of a recipient that did not exist when the message
 #: was sent. It is looked up again at the tick barrier.
@@ -86,9 +89,13 @@ class MessageBus:
         """
         self._send(message)
 
-    def _send(self, message: Message, *, bounded: bool = True) -> None:
+    def _send(
+        self, message: Message, *, bounded: bool = True, guard: "_StepGuard | None" = None
+    ) -> None:
         to = message.to
         with self._lock:
+            if guard is not None:
+                guard.check()
             if to == BROADCAST:
                 sender = message.sender
                 targets = [item for item in self._mailboxes.items() if item[0] != sender]
@@ -101,8 +108,19 @@ class MessageBus:
                 for name, mailbox in targets:
                     if self._is_full(name, mailbox):
                         raise MailboxFull(name)
-            for _, mailbox in targets:
-                mailbox.append(message)
+
+            def deliver() -> None:
+                for _, mailbox in targets:
+                    mailbox.append(message)
+
+            if guard is None:
+                deliver()
+            else:
+                guard.run_if_active(deliver)
+
+    def _send_guarded(self, message: Message, guard: "_StepGuard") -> None:
+        """Deliver only if a timed-out step has not been revoked meanwhile."""
+        self._send(message, guard=guard)
 
     def _is_full(self, name: str, mailbox: deque[Message]) -> bool:
         limit = None if self._capacity is None else self._capacity(name)
@@ -287,7 +305,12 @@ class _Outbox:
         self._lock = threading.Lock()
         self._messages: list[tuple[Message, deque[Message] | None]] | None = []
 
-    def stage(self, message: Message, recipient: deque[Message] | None) -> bool:
+    def stage(
+        self,
+        message: Message,
+        recipient: deque[Message] | None,
+        guard: "_StepGuard | None" = None,
+    ) -> bool:
         """Hold ``message`` for the barrier; ``False`` once the outbox closed.
 
         A context used after its tick, e.g. from a thread the step started,
@@ -297,7 +320,10 @@ class _Outbox:
             messages = self._messages
             if messages is None:
                 return False
-            messages.append((message, recipient))
+            if guard is None:
+                messages.append((message, recipient))
+            else:
+                guard.run_if_active(lambda: messages.append((message, recipient)))
             return True
 
     @property

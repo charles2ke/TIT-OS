@@ -97,6 +97,29 @@ class OpenAIAgentsAdapter(PlatformAdapter):
         for agent, items in (data.get("history") or {}).items():
             self._history[agent] = list(items)
 
+    def save_agent_state(self, agent: str) -> dict[str, Any]:
+        save_state = self.save_state
+        # Keep the built-in path proportional to this agent's history. A
+        # subclass override still runs so it can add its own snapshot fields.
+        if getattr(save_state, "__func__", None) is OpenAIAgentsAdapter.save_state:
+            state = {}
+        else:
+            state = dict(save_state())
+        state["history"] = list(self._history.get(agent, ()))
+        return state
+
+    def load_agent_state(self, agent: str, data: dict[str, Any]) -> None:
+        state = dict(data)
+        history = state.get("history")
+        if isinstance(history, Mapping):
+            # Snapshots written before per-agent state was introduced kept the
+            # adapter-wide mapping in every agent record.
+            history = history.get(agent, ())
+        if not isinstance(history, (list, tuple)):
+            history = ()
+        state["history"] = {agent: list(history)}
+        self.load_state(state)
+
 
 def _content(payload: Any) -> str:
     if isinstance(payload, str):

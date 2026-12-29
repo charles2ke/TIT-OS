@@ -75,13 +75,23 @@ class _StepGuard:
             return True
 
     def check(self) -> None:
+        with self._lock:
+            self._check_locked()
+
+    def _check_locked(self) -> None:
         if self._revoked:
             raise StepTimeout(self._message)
+
+    def run_if_active(self, action: Callable[[], Any]) -> Any:
+        """Run one short kernel mutation only if revocation has not won."""
+        with self._lock:
+            self._check_locked()
+            return action()
 
     def set_state(self, agent: "Agent", state: AgentState) -> None:
         # Under the lock, so a late call cannot overwrite the FAILED state.
         with self._lock:
-            self.check()
+            self._check_locked()
             agent.state = state
 
 
@@ -117,11 +127,19 @@ class Context:
         bus = self.kernel.bus
         outbox = self._outbox
         if outbox is None:
-            bus.send(message)
+            if self._guard is None:
+                bus.send(message)
+            else:
+                bus._send_guarded(message, self._guard)
             return message
-        if not outbox.stage(message, bus._stage_mailbox(to)):
+        recipient = bus._stage_mailbox(to)
+        self._check()
+        if not outbox.stage(message, recipient, self._guard):
             self._check()
-            bus.send(message)
+            if self._guard is None:
+                bus.send(message)
+            else:
+                bus._send_guarded(message, self._guard)
         return message
 
     def broadcast(self, payload: Any = None, **metadata: Any) -> Message:
