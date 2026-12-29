@@ -597,7 +597,9 @@ class Kernel:
             self._clear_restart_hook(agent)
             return False
         agent.restarts += 1
-        if agent._restart_pending or _abandoned_is_running(agent):
+        if agent._restart_in_progress:
+            pass
+        elif agent._restart_pending or _abandoned_is_running(agent):
             with self._lock:
                 agent._restart_pending = True
                 if self._agents.get(agent.name) is agent:
@@ -617,6 +619,11 @@ class Kernel:
         with self._lock:
             agent._restart_pending = False
             self._pending_restarts.pop(id(agent), None)
+
+    def _timed_restart_hook(self, agent: Agent, guard: _StepGuard) -> None:
+        guard.check()
+        self._run_restart_hook(agent)
+        guard.run_if_active(lambda: setattr(agent, "_restart_in_progress", False))
 
     def _escalate(self, agent: Agent) -> None:
         """Tell ``agent``'s parent that it failed for good, if it has one."""
@@ -707,6 +714,7 @@ class Kernel:
             with self._step_span(agent, tick):
                 if agent.step_timeout is None:
                     _check_abandoned(agent)
+                    agent._restart_in_progress = False
                     self._run_restart_hook(agent)
                     agent.step(ctx)
                 else:
@@ -727,6 +735,7 @@ class Kernel:
             with self._step_span(agent, tick):
                 if agent.step_timeout is None:
                     _check_abandoned(agent)
+                    agent._restart_in_progress = False
                     self._run_restart_hook(agent)
                     result = agent.step(ctx)
                     if inspect.isawaitable(result):
@@ -777,9 +786,9 @@ class Kernel:
             agent._abandoned = None
         elif previous is not None:
             _check_abandoned(agent)
-        self._run_restart_hook(agent)
         deadline = monotonic() + timeout
         guard = ctx._guard = _StepGuard(_timed_out(agent, timeout))
+        agent._restart_in_progress = agent._restart_pending
         finished = threading.Event()
         result: Any = None
         error: BaseException | None = None
@@ -787,7 +796,9 @@ class Kernel:
         def target() -> None:
             nonlocal result, error
             try:
+                guard.check()
                 with contextlib.nullcontext() if scope is None else scope():
+                    self._timed_restart_hook(agent, guard)
                     result = agent.step(ctx)
             except BaseException as exc:  # noqa: BLE001 - raised again by the waiting thread
                 error = exc
@@ -848,9 +859,9 @@ class Kernel:
                 if not previous.done():
                     raise StepTimeout(_still_running(agent, timeout))
             agent._abandoned = None
-        self._run_restart_hook(agent)
         deadline = monotonic() + timeout
-        if self.backend._is_async_agent(agent):
+        agent._restart_in_progress = agent._restart_pending
+        if self.backend._is_async_agent(agent) and not agent._restart_pending:
             ctx._guard = _StepGuard(_timed_out(agent, timeout))
             result = agent.step(ctx)
         else:
@@ -926,7 +937,11 @@ class Kernel:
             except StepTimeout:
                 return
             try:
-                result, error = context.run(agent.step, ctx), None
+                def run() -> Any:
+                    self._timed_restart_hook(agent, guard)
+                    return agent.step(ctx)
+
+                result, error = context.run(run), None
             except BaseException as exc:  # noqa: BLE001 - raised by the scheduler
                 result, error = None, exc
             with lock:

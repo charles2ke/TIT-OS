@@ -287,6 +287,7 @@ class Agent:
         #: How often the kernel has restarted this agent so far.
         self.restarts = 0
         self._restart_pending = False
+        self._restart_in_progress = False
 
     def on_restart(self) -> None:
         """Hook called before a restarted agent's next step.

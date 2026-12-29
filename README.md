@@ -541,7 +541,9 @@ class Worker(Agent):
   own full timeout. If the timeout is cleared while the old step is still
   active, the retry fails immediately rather than running concurrently.
   The restart hook is deferred until the abandoned step finishes, before
-  the next attempt; explicit snapshots are rejected and automatic checkpoints
+  the next attempt. With a timeout, the hook shares the retry's time limit;
+  if it overruns, it continues in the background and must finish before
+  another retry. Explicit snapshots are rejected and automatic checkpoints
   are deferred until that pending reset completes.
   Under `AsyncBackend` the step is cancelled, but
   a coroutine that blocks the event loop cannot be timed out. `CudaBackend`
