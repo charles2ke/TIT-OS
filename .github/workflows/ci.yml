@@ -135,7 +135,7 @@ jobs:
           PIP_BUILD_CONSTRAINT: ""
         run: |
           python -m venv "$RUNNER_TEMP/downstream"
-          "$RUNNER_TEMP/downstream/bin/python" -m pip install "setuptools==77.0.3" "build==1.6.1"
+          "$RUNNER_TEMP/downstream/bin/python" -m pip install "setuptools==78.1.1" "build==1.6.1"
           tar -xzf dist/titoos-*.tar.gz -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/downstream/bin/python" -m build --no-isolation --outdir "$RUNNER_TEMP/downstream-dist" "$RUNNER_TEMP"/titoos-*/
       - name: Import the installed wheel
