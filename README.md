@@ -538,6 +538,9 @@ class Worker(Agent):
   `step_timeout`, and fails again if it does not. A new step then receives its
   own full timeout. If the timeout is cleared while the old step is still
   active, the retry fails immediately rather than running concurrently.
+  The restart hook is deferred until the abandoned step finishes, before
+  the next attempt; explicit snapshots are rejected and automatic checkpoints
+  are deferred until that pending reset completes.
   Under `AsyncBackend` the step is cancelled, but
   a coroutine that blocks the event loop cannot be timed out. `CudaBackend`
   rejects agents with a step timeout, since abandoned GPU work could outlive

@@ -51,6 +51,10 @@ _MAX_DEAD_LETTERS = 1000
 _FINISHED = (AgentState.DONE, AgentState.FAILED)
 _logger = logging.getLogger(__name__)
 
+_spawn_registration: contextvars.ContextVar[
+    tuple["Kernel", Agent, _StepGuard] | None
+] = contextvars.ContextVar("spawn_registration", default=None)
+
 
 class _PlatformAdapterCloseError(RuntimeError):
     """Raised after every platform adapter has been given a chance to close."""
@@ -166,6 +170,7 @@ class Kernel:
         #: the workers are done.
         self.shutdown_thread: threading.Thread | None = None
         self._lock = threading.RLock()
+        self._decision_lock = threading.Lock()
         #: The outbox of each agent scheduled in the tick being run, by name;
         #: ``None`` between ticks.
         self._outboxes: dict[str, _Outbox] | None = None
@@ -178,6 +183,11 @@ class Kernel:
         #: barrier.
         self._requests: dict[str, Approval] = {}
         self._usage: dict[str, dict[str, Usage]] = {}
+        self._pending_restarts: dict[int, Agent] = {}
+        # Keep timed-out work alive in the snapshot guard even after unregister.
+        self._abandoned_work: dict[
+            int, tuple[threading.Thread | asyncio.Task[Any], str]
+        ] = {}
 
     @property
     def tick(self) -> int:
@@ -257,11 +267,20 @@ class Kernel:
         if agent.max_mailbox is not None and agent.max_mailbox < 1:
             raise ValueError("max_mailbox must be at least 1, or None for no limit")
         with self._lock:
-            if agent.name in self._agents:
-                raise ValueError(f"agent already registered: {agent.name!r}")
-            if parent is not None:
-                agent.parent = parent
-            self._agents[agent.name] = agent
+            def register_agent() -> None:
+                if agent.name in self._agents:
+                    raise ValueError(f"agent already registered: {agent.name!r}")
+                if parent is not None:
+                    agent.parent = parent
+                self._agents[agent.name] = agent
+                if agent._restart_pending:
+                    self._pending_restarts[id(agent)] = agent
+
+            registration = _spawn_registration.get()
+            if registration is not None and registration[0] is self and registration[1] is agent:
+                registration[2].run_if_active(register_agent)
+            else:
+                register_agent()
             self.bus.register(agent.name)
         audit = self.audit
         if audit is not None:
@@ -275,7 +294,9 @@ class Kernel:
             )
         return agent
 
-    def _spawn(self, spawner: Agent, agent: Agent) -> Agent:
+    def _spawn(
+        self, spawner: Agent, agent: Agent, guard: _StepGuard | None = None
+    ) -> Agent:
         """Register ``agent`` as ``spawner``'s child, for :meth:`Context.spawn`.
 
         The lineage is set before :meth:`register` runs, so an override of it
@@ -284,10 +305,13 @@ class Kernel:
         agent that is already registered never changes, not even briefly.
         """
         with self._lock:  # re-entrant, so register() takes it too
+            if guard is not None:
+                guard.check()
             if agent.name in self._agents:
                 raise ValueError(f"agent already registered: {agent.name!r}")
             previous = agent.lineage
             agent.lineage = (spawner.name, *spawner.lineage)
+            token = _spawn_registration.set((self, agent, guard) if guard is not None else None)
             try:
                 return self.register(agent, parent=spawner.name)
             except BaseException:
@@ -296,6 +320,8 @@ class Kernel:
                 if self._agents.get(agent.name) is not agent:
                     agent.lineage = previous
                 raise
+            finally:
+                _spawn_registration.reset(token)
 
     def _call_integration(
         self,
@@ -390,7 +416,9 @@ class Kernel:
 
     def unregister(self, name: str) -> None:
         with self._lock:
-            self._agents.pop(name, None)
+            agent = self._agents.pop(name, None)
+            if agent is not None:
+                self._pending_restarts.pop(id(agent), None)
             self._approvals.pop(name, None)
         for message in self.bus._reclaim(name):
             self._dead_letter(message, name, "recipient_gone")
@@ -420,26 +448,37 @@ class Kernel:
             raise ValueError("approver must be a non-empty string")
         if reason is not None and not isinstance(reason, str):
             raise TypeError("reason must be a string")
-        with self._lock:
-            for approval in self.approvals:
-                if approval.id == approval_id:
-                    break
-            else:
-                raise KeyError(f"no approval {approval_id!r} is pending")
-            decided = replace(approval, status=status, approver=approver, reason=reason)
-            self._approvals[approval.agent][-1] = decided
-            self._agents[approval.agent].state = AgentState.READY
-        audit = self.audit
-        if audit is not None:
-            audit.record(
-                "approval.decided",
-                actor=approver,
-                target=approval.agent,
-                outcome="ok" if decided.granted else "denied",
-                tick=self._tick,
-                approval=approval.id,
-                key=approval.key,
-            )
+        with self._decision_lock:
+            with self._lock:
+                for approval in self.approvals:
+                    if approval.id == approval_id:
+                        break
+                else:
+                    raise KeyError(f"no approval {approval_id!r} is pending")
+                agent = self._agents[approval.agent]
+                tick = self._tick
+                decided = replace(approval, status=status, approver=approver, reason=reason)
+            audit = self.audit
+            if audit is not None:
+                audit.record(
+                    "approval.decided",
+                    actor=approver,
+                    target=approval.agent,
+                    outcome="ok" if decided.granted else "denied",
+                    tick=tick,
+                    approval=approval.id,
+                    key=approval.key,
+                )
+            with self._lock:
+                held = self._approvals.get(approval.agent)
+                if (
+                    self._agents.get(approval.agent) is not agent
+                    or not held
+                    or held[-1] is not approval
+                ):
+                    raise KeyError(f"no approval {approval_id!r} is pending")
+                held[-1] = decided
+                agent.state = AgentState.READY
         return decided
 
     def _request_approval(self, request: Approval) -> Approval:
@@ -520,14 +559,32 @@ class Kernel:
         so a crash mid-job does not lose work.
         """
         if agent.restart_policy is not RestartPolicy.ON_FAILURE:
+            self._clear_restart_hook(agent)
             return False
         if agent.restarts >= agent.max_restarts:
+            self._clear_restart_hook(agent)
             return False
         agent.restarts += 1
-        agent.on_restart()
+        if agent._restart_pending or _abandoned_is_running(agent):
+            with self._lock:
+                agent._restart_pending = True
+                if self._agents.get(agent.name) is agent:
+                    self._pending_restarts[id(agent)] = agent
+        else:
+            agent.on_restart()
         agent.state = AgentState.READY
         self.bus.requeue(agent.name, inbox)
         return True
+
+    def _run_restart_hook(self, agent: Agent) -> None:
+        if agent._restart_pending:
+            agent.on_restart()
+            self._clear_restart_hook(agent)
+
+    def _clear_restart_hook(self, agent: Agent) -> None:
+        with self._lock:
+            agent._restart_pending = False
+            self._pending_restarts.pop(id(agent), None)
 
     def _escalate(self, agent: Agent) -> None:
         """Tell ``agent``'s parent that it failed for good, if it has one."""
@@ -618,6 +675,7 @@ class Kernel:
             with self._step_span(agent, tick):
                 if agent.step_timeout is None:
                     _check_abandoned(agent)
+                    self._run_restart_hook(agent)
                     agent.step(ctx)
                 else:
                     self._step_limited(agent, ctx, agent.step_timeout, scope)
@@ -637,6 +695,7 @@ class Kernel:
             with self._step_span(agent, tick):
                 if agent.step_timeout is None:
                     _check_abandoned(agent)
+                    self._run_restart_hook(agent)
                     result = agent.step(ctx)
                     if inspect.isawaitable(result):
                         await result
@@ -679,6 +738,9 @@ class Kernel:
             if previous.is_alive():
                 raise StepTimeout(_still_running(agent, timeout))
             agent._abandoned = None
+        elif previous is not None:
+            _check_abandoned(agent)
+        self._run_restart_hook(agent)
         deadline = monotonic() + timeout
         guard = ctx._guard = _StepGuard(_timed_out(agent, timeout))
         finished = threading.Event()
@@ -704,7 +766,7 @@ class Kernel:
         )
         thread.start()
         if not finished.wait(max(0.0, deadline - monotonic())) and guard.revoke():
-            agent._abandoned = thread
+            self._track_abandoned(agent, thread)
             raise StepTimeout(_timed_out(agent, timeout))
         finished.wait()
         if error is not None:
@@ -713,6 +775,19 @@ class Kernel:
             finally:
                 error = None  # break the cycle through this frame
         return result
+
+    def _track_abandoned(
+        self, agent: Agent, worker: threading.Thread | asyncio.Task[Any]
+    ) -> None:
+        with self._lock:
+            self._prune_abandoned_work_locked()
+            agent._abandoned = worker
+            self._abandoned_work[id(worker)] = (worker, agent.name)
+
+    def _prune_abandoned_work_locked(self) -> None:
+        for worker_id, (worker, _) in tuple(self._abandoned_work.items()):
+            if not _abandoned_worker_is_running(worker):
+                del self._abandoned_work[worker_id]
 
     async def _step_limited_async(self, agent: Agent, ctx: Context, timeout: float) -> None:
         """Await a step on the event loop, giving up after ``timeout`` seconds."""
@@ -728,6 +803,7 @@ class Kernel:
                 if not previous.done():
                     raise StepTimeout(_still_running(agent, timeout))
             agent._abandoned = None
+        self._run_restart_hook(agent)
         deadline = monotonic() + timeout
         if self.backend._is_async_agent(agent):
             ctx._guard = _StepGuard(_timed_out(agent, timeout))
@@ -750,7 +826,7 @@ class Kernel:
         assert ctx._guard is not None
         ctx._guard._finished = False  # a sync step that returned an awaitable
         ctx._guard.revoke()
-        agent._abandoned = task
+        self._track_abandoned(agent, task)
         task.cancel()
         # Mark its exception as seen, so asyncio does not log it as lost.
         task.add_done_callback(lambda done: done.cancelled() or done.exception())
@@ -790,6 +866,8 @@ class Kernel:
 
     def _run_tick(self, live: tuple[Agent, ...]) -> TickReport:
         """One tick over ``live``, the live agents as of this tick boundary."""
+        with self._lock:
+            self._prune_abandoned_work_locked()
         instruments, audit = self._instruments, self.audit
         started = perf_counter() if instruments is not None else 0.0
         errors_before = len(self.errors)
@@ -1036,19 +1114,22 @@ class Kernel:
 
         Must be called between ticks — never from inside an agent's
         ``step()``, where agents are mid-execution and the picture would be
-        inconsistent.
+        inconsistent. A registered agent's deferred restart hook must also
+        have completed.
         """
         with self._lock:
             running = [a.name for a in self._agents.values() if a.state is AgentState.RUNNING]
-            abandoned = [
-                a.name
-                for a in self._agents.values()
-                if (
-                    isinstance(a._abandoned, threading.Thread) and a._abandoned.is_alive()
-                ) or (
-                    isinstance(a._abandoned, asyncio.Task) and not a._abandoned.done()
-                )
-            ]
+            abandoned = set()
+            for worker_id, (worker, name) in tuple(self._abandoned_work.items()):
+                if _abandoned_worker_is_running(worker):
+                    abandoned.add(name)
+                else:
+                    del self._abandoned_work[worker_id]
+            abandoned.update(
+                agent.name
+                for agent in self._agents.values()
+                if _abandoned_is_running(agent)
+            )
             if running:
                 raise RuntimeError(
                     "cannot snapshot while agents are running: "
@@ -1058,6 +1139,12 @@ class Kernel:
                 raise SnapshotBusyError(
                     "cannot snapshot while agents are running: "
                     f"{', '.join(sorted(abandoned))}"
+                )
+            pending = [a.name for a in self._pending_restarts.values() if a._restart_pending]
+            if pending:
+                raise SnapshotBusyError(
+                    "cannot snapshot while restart hooks are pending: "
+                    f"{', '.join(sorted(pending))}"
                 )
             records = tuple(
                 AgentRecord(
@@ -1356,13 +1443,20 @@ def _timed_out(agent: Agent, timeout: float) -> str:
     return f"agent {agent.name!r} exceeded its step_timeout of {timeout:g} s"
 
 
-def _check_abandoned(agent: Agent) -> None:
-    previous = agent._abandoned
-    if (
-        isinstance(previous, threading.Thread) and previous.is_alive()
+def _abandoned_is_running(agent: Agent) -> bool:
+    return _abandoned_worker_is_running(agent._abandoned)
+
+
+def _abandoned_worker_is_running(worker: Any) -> bool:
+    return (
+        isinstance(worker, threading.Thread) and worker.is_alive()
     ) or (
-        isinstance(previous, asyncio.Task) and not previous.done()
-    ):
+        isinstance(worker, asyncio.Task) and not worker.done()
+    )
+
+
+def _check_abandoned(agent: Agent) -> None:
+    if _abandoned_is_running(agent):
         raise StepTimeout(
             f"agent {agent.name!r} could not step: "
             "an earlier step that timed out is still running"

@@ -159,7 +159,7 @@ class Context:
         integration calls that the running agent may make too.
         """
         self._check()
-        return self.kernel._spawn(self.agent, agent)
+        return self.kernel._spawn(self.agent, agent, self._guard)
 
     def children(self) -> tuple["Agent", ...]:
         """The agents spawned by the running agent that still exist."""
@@ -286,12 +286,14 @@ class Agent:
         self.parent: str | None = None
         #: How often the kernel has restarted this agent so far.
         self.restarts = 0
+        self._restart_pending = False
 
     def on_restart(self) -> None:
-        """Hook called just before a restarted agent becomes runnable again.
+        """Hook called before a restarted agent's next step.
 
         Override to reset any internal state the failed step may have left
-        inconsistent. The default does nothing.
+        inconsistent. A timed-out step must finish before the hook runs. The
+        default does nothing.
         """
 
     @property

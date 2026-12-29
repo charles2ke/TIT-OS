@@ -20,7 +20,6 @@ import contextlib
 import logging
 import os
 import re
-import sqlite3
 import threading
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
@@ -118,6 +117,8 @@ class SQLiteCheckpointStore(CheckpointStore):
     """
 
     def __init__(self, path: str | os.PathLike[str], *, keep: int | None = 5) -> None:
+        import sqlite3
+
         self.keep = _check_keep(keep)
         self.path = os.fspath(path)
         if self.path != ":memory:":
@@ -305,7 +306,7 @@ class Checkpointer:
                 self._deferred = True
             if not was_deferred:
                 _logger.warning(
-                    "Automatic checkpoint deferred: timed-out agent work is still active; "
+                    "Automatic checkpoint deferred: agent work or a restart reset is pending; "
                     "recent changes are not durable"
                 )
             return

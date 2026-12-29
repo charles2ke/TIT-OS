@@ -60,6 +60,34 @@ class Counter(Agent):
 FACTORIES = {"Counter": Counter}
 
 
+def test_kernel_and_file_store_work_without_sqlite(tmp_path):
+    code = textwrap.dedent("""
+        import builtins
+        import sys
+
+        original_import = builtins.__import__
+
+        def without_sqlite(name, *args, **kwargs):
+            if name in {"sqlite3", "_sqlite3"}:
+                raise ModuleNotFoundError("SQLite is unavailable", name=name)
+            return original_import(name, *args, **kwargs)
+
+        builtins.__import__ = without_sqlite
+        from titoos import Checkpointer, FileCheckpointStore, Kernel, SQLiteCheckpointStore
+
+        kernel = Kernel(checkpoint=Checkpointer(FileCheckpointStore(sys.argv[1])))
+        kernel.run(0)
+        assert kernel.snapshot().tick == 0
+        try:
+            SQLiteCheckpointStore(":memory:")
+        except ModuleNotFoundError as error:
+            assert error.name == "sqlite3"
+        else:
+            raise AssertionError("SQLite store did not require sqlite3")
+    """)
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], check=True)
+
+
 def resume(store, **options):
     return Kernel.resume(
         Checkpointer(store, **options), FACTORIES, setup=lambda k: k.register(Counter("a"))
