@@ -181,7 +181,7 @@ class Kernel:
         self._approvals: dict[str, list[Approval]] = {}
         #: What the agents of the running tick asked for, published at the
         #: barrier.
-        self._requests: dict[str, Approval] = {}
+        self._requests: dict[str, tuple[Agent, Approval]] = {}
         self._usage: dict[str, dict[str, Usage]] = {}
         self._pending_restarts: dict[int, Agent] = {}
         # Keep timed-out work alive in the snapshot guard even after unregister.
@@ -266,8 +266,8 @@ class Kernel:
         :meth:`Context.spawn` calls this with the kernel's lock held, so an
         override must not wait there for another thread that uses the kernel.
         """
-        if agent.step_timeout is not None and not agent.step_timeout > 0:
-            raise ValueError("step_timeout must be positive, or None for no limit")
+        if agent.step_timeout is not None:
+            _validate_step_timeout(agent.step_timeout)
         if agent.max_mailbox is not None and agent.max_mailbox < 1:
             raise ValueError("max_mailbox must be at least 1, or None for no limit")
         with self._lock:
@@ -499,18 +499,19 @@ class Kernel:
 
     def _publish_requests(
         self,
-        requests: Mapping[str, Approval],
+        requests: Mapping[str, tuple[Agent, Approval]],
         received: Mapping[str, Sequence[Message]],
-    ) -> None:
+    ) -> set[str]:
         """Make the requests of a tick known and give their agents the mail back."""
         audit = self.audit
-        for name, request in requests.items():
+        published: set[str] = set()
+        for name, (requester, request) in requests.items():
             mail = received[name]
-            self.bus.requeue(name, mail)
             with self._lock:
-                agent = self._agents.get(name)
-                if agent is None:
+                if self._agents.get(name) is not requester:
                     continue
+                agent = requester
+                self.bus.requeue(name, mail)
             if audit is not None:
                 audit.record(
                     "approval.requested",
@@ -525,6 +526,8 @@ class Kernel:
                 held = self._approvals.setdefault(name, [])
                 held[:] = [approval for approval in held if approval.key != request.key]
                 held.append(replace(request, mail=len(mail)))
+                published.add(name)
+        return published
 
     def _record_usage(self, agent: str, model: str, usage: Usage) -> None:
         if not isinstance(model, str) or not model:
@@ -721,7 +724,7 @@ class Kernel:
     def _pause(self, agent: Agent, request: Approval) -> bool:
         agent.state = AgentState.WAITING
         with self._lock:
-            self._requests[agent.name] = request
+            self._requests[agent.name] = (agent, request)
         return True
 
     def _step_limited(
@@ -736,6 +739,7 @@ class Kernel:
         A plain daemon thread rather than a pool: a pool would wait for the
         abandoned step when the interpreter exits.
         """
+        _validate_step_timeout(timeout)
         previous = agent._abandoned
         if isinstance(previous, threading.Thread):
             previous.join(timeout)
@@ -769,10 +773,17 @@ class Kernel:
             daemon=True,
         )
         thread.start()
-        if not finished.wait(max(0.0, deadline - monotonic())) and guard.revoke():
-            self._track_abandoned(agent, thread)
-            raise StepTimeout(_timed_out(agent, timeout))
-        finished.wait()
+        tracked = False
+        try:
+            if not finished.wait(min(timeout, max(0.0, deadline - monotonic()))) and guard.revoke():
+                self._track_abandoned(agent, thread)
+                tracked = True
+                raise StepTimeout(_timed_out(agent, timeout))
+            finished.wait()
+        except BaseException:
+            if not tracked and guard.revoke():
+                self._track_abandoned(agent, thread)
+            raise
         if error is not None:
             try:
                 raise error
@@ -795,6 +806,7 @@ class Kernel:
 
     async def _step_limited_async(self, agent: Agent, ctx: Context, timeout: float) -> None:
         """Await a step on the event loop, giving up after ``timeout`` seconds."""
+        _validate_step_timeout(timeout)
         previous = agent._abandoned
         if isinstance(previous, threading.Thread):
             await _in_own_thread(previous.join, timeout)
@@ -941,7 +953,8 @@ class Kernel:
                 for agent, ok in zip(scheduled, outcomes)
                 if ok and agent.name in requests
             }
-            self._publish_requests(requests, received)
+            published = self._publish_requests(requests, received)
+            requests = {name: request for name, request in requests.items() if name in published}
 
         # Supervision runs at the barrier, in registration order, so restarts
         # and escalation messages do not depend on worker timing. Restarts are
@@ -1445,6 +1458,14 @@ class Kernel:
 #: The original Kernel.step, so run() can tell when it has been overridden,
 #: replaced or patched.
 _KERNEL_STEP = Kernel.step
+
+
+def _validate_step_timeout(timeout: float) -> None:
+    if not 0 < timeout <= threading.TIMEOUT_MAX:
+        raise ValueError(
+            f"step_timeout must be positive and at most {threading.TIMEOUT_MAX:g}, "
+            "or None for no limit"
+        )
 
 
 def _timed_out(agent: Agent, timeout: float) -> str:

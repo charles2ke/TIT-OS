@@ -164,6 +164,7 @@ let shownApprovals = null;
 let approvalRefresh = 0;
 let approvalRendered = 0;
 let stateRefreshing = false;
+let stateRefreshPending = false;
 
 class AuthError extends Error {}
 
@@ -394,19 +395,31 @@ async function refreshApprovals() {
   }
 }
 
-async function refresh() {
-  if (role === null) return;
-  refreshApprovals();
-  if (stateRefreshing) return;
+async function refreshState(force = false) {
+  if (stateRefreshing) {
+    if (force) stateRefreshPending = true;
+    return;
+  }
   stateRefreshing = true;
   try {
-    render(await api("GET", "/api/state"));
-  } catch (err) {
-    if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
-    else show(`Refresh failed: ${err.message}`, true);
+    do {
+      stateRefreshPending = false;
+      try {
+        render(await api("GET", "/api/state"));
+      } catch (err) {
+        if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
+        else show(`Refresh failed: ${err.message}`, true);
+      }
+    } while (stateRefreshPending && role !== null);
   } finally {
     stateRefreshing = false;
   }
+}
+
+async function refresh(forceState = false) {
+  if (role === null) return;
+  refreshApprovals();
+  await refreshState(forceState);
 }
 
 async function action(button, fn) {
@@ -418,7 +431,7 @@ async function action(button, fn) {
     else show(err.message, true);
   } finally {
     button.disabled = !canOperate();
-    await refresh();
+    await refresh(true);
   }
 }
 

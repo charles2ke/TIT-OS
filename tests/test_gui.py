@@ -286,8 +286,8 @@ def test_replay_page_needs_its_anchors_once_whatever_the_line_endings(monkeypatc
         replay_page({})
 
 
-@pytest.mark.parametrize("scenario", ["replay", "dashboard"])
-def test_dashboard_javascript_approvals(scenario):
+@pytest.mark.parametrize("scenario", ["replay", "dashboard", "action-overlap"])
+def test_dashboard_javascript_behavior(scenario):
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is needed to exercise the dashboard JavaScript")

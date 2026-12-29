@@ -243,6 +243,35 @@ def test_unregistering_withdraws_the_request():
     assert kernel.snapshot().approvals == ()
 
 
+def test_approval_is_not_transferred_when_name_is_reused_before_barrier():
+    replacement_ran = []
+    replacement_mail = []
+
+    class Replacement(Agent):
+        def step(self, ctx):
+            replacement_ran.append(self.name)
+            replacement_mail.extend(message.payload for message in ctx.inbox)
+            ctx.exit()
+
+    class Original(Agent):
+        def step(self, ctx):
+            ctx.kernel.unregister(self.name)
+            ctx.kernel.register(Replacement(self.name))
+            ctx.request_approval("go")
+
+    kernel = Kernel()
+    kernel.register(Original("worker"))
+    kernel.bus.post("user", "worker", "old mail")
+
+    report = kernel.step()
+
+    assert kernel.approvals == ()
+    assert report.paused == ()
+    assert kernel.step().ran == ("worker",)
+    assert replacement_ran == ["worker"]
+    assert replacement_mail == []
+
+
 def test_the_audit_trail_has_decision_and_approver_but_not_what_was_said():
     audit, metrics = AuditLog(), Metrics()
     kernel = Kernel(audit=audit, metrics=metrics)

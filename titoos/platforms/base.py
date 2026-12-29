@@ -40,6 +40,7 @@ from typing import (
     Mapping,
     Protocol,
     Sequence,
+    TYPE_CHECKING,
     Union,
     runtime_checkable,
 )
@@ -48,6 +49,9 @@ from ..agent import Agent, Context
 from ..integrations.base import IntegrationError
 from ..message import Message
 from ..usage import Usage
+
+if TYPE_CHECKING:
+    from ..kernel import Kernel
 
 #: Shared read-only mapping reused by outbound messages without metadata.
 _EMPTY_METADATA: Mapping[str, Any] = MappingProxyType({})
@@ -346,6 +350,21 @@ class PlatformAgent(Agent):
     the sender of the turn.
     """
 
+    @property
+    def _restart_pending(self) -> bool:
+        return getattr(self, "_platform_restart_pending", False)
+
+    @_restart_pending.setter
+    def _restart_pending(self, pending: bool) -> None:
+        if pending and not self._restart_pending:
+            # Keep the original failure tick across retries while a timed-out
+            # step is still running; later failures may not enter step at all.
+            before_context = getattr(self, "_before_context", None)
+            self._pending_failure_tick = (
+                before_context[0].tick if before_context is not None else None
+            )
+        self._platform_restart_pending = pending
+
     def __init__(
         self,
         name: str,
@@ -371,14 +390,18 @@ class PlatformAgent(Agent):
         #: Completed platform turns, which is what ``max_turns`` counts.
         self.turns = 0
         self._seeded = seed is None
-        #: ``turns`` and ``_seeded`` before the step being run.
-        self._before = (0, self._seeded)
+        #: The state and kernel tick before the last step that actually began.
+        self._before: tuple[int, bool] | None = None
+        self._before_context: tuple[Kernel, int] | None = None
 
     # --- the tick ----------------------------------------------------------
 
     def _begin(self, ctx: Context) -> PlatformTurn | None:
         """The turn to run, or ``None`` when there is nothing to do."""
+        if self._restart_pending and self._pending_failure_tick is None:
+            self._pending_failure_tick = ctx.tick
         self._before = (self.turns, self._seeded)
+        self._before_context = (ctx.kernel, ctx.tick)
         if not ctx.inbox and self._seeded:
             ctx.wait()
             return None
@@ -446,8 +469,20 @@ class PlatformAgent(Agent):
 
     def on_restart(self) -> None:
         # A reply that cannot be delivered fails the step at the tick barrier,
-        # after the turn was counted; it is going to be run again.
-        self.turns, self._seeded = self._before
+        # after the turn was counted. A backend can also fail before step()
+        # starts, in which case the previous tick must not be rolled back.
+        before_context = self._before_context
+        if self._before is not None and before_context is not None:
+            kernel, tick = before_context
+            try:
+                registered = kernel.get(self.name) is self
+            except KeyError:
+                registered = False
+            failure_tick = self._pending_failure_tick if self._restart_pending else kernel.tick
+            if registered and failure_tick == tick:
+                self.turns, self._seeded = self._before
+        self._before = None
+        self._before_context = None
 
     def step(self, ctx: Context) -> None:
         turn = self._begin(ctx)
@@ -488,6 +523,8 @@ class PlatformAgent(Agent):
     def load_state(self, data: dict[str, Any]) -> None:
         self.turns = int(data.get("turns", 0))
         self._seeded = bool(data.get("seeded", self.seed is None))
+        self._before = None
+        self._before_context = None
         self.adapter.load_agent_state(self.name, dict(data.get("platform") or {}))
 
 

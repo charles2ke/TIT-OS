@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from titoos import (
@@ -351,6 +353,142 @@ def test_a_failed_seed_is_retried_after_a_restart():
 
     assert adapter.requests == ["go", "go", "go"]
     assert agent.restarts == 2
+
+
+@pytest.mark.parametrize("async_agent", [False, True])
+@pytest.mark.parametrize("restored", [False, True])
+def test_pre_step_failure_does_not_undo_a_completed_turn(async_agent, restored):
+    class FailBeforeStep(AsyncBackend if async_agent else SerialBackend):
+        fail_next = False
+
+        def run_tick(self, kernel, agents, inboxes, tick):
+            if self.fail_next:
+                self.fail_next = False
+                return [
+                    kernel._record_failure(agent, RuntimeError("backend failed"))
+                    for agent in agents
+                ]
+            return super().run_tick(kernel, agents, inboxes, tick)
+
+    backend = FailBeforeStep()
+    adapter = FakePlatform(replies=[None, None])
+    agent_type = AsyncPlatformAgent if async_agent else PlatformAgent
+    with Kernel(backend=backend) as kernel:
+        agent = agent_type("assistant", adapter, seed="seed", max_turns=2)
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        kernel.register(agent)
+        assert kernel.step().ran == ("assistant",)
+        if restored:
+            data = agent.save_state()
+            kernel.unregister("assistant")
+            agent = agent_type("assistant", adapter, seed="seed", max_turns=2)
+            agent.restart_policy = RestartPolicy.ON_FAILURE
+            agent.load_state(data)
+            kernel.register(agent)
+        kernel.bus.post("user", "assistant", "next")
+        backend.fail_next = True
+        assert kernel.step().restarted == ("assistant",)
+        assert agent.turns == 1
+        assert kernel.step().ran == ("assistant",)
+        assert adapter.requests == ["seed", "next"]
+        assert agent.turns == 2
+        assert not agent.is_alive
+
+
+def test_delivery_failure_rolls_back_a_completed_platform_turn():
+    adapter = FakePlatform(replies=["reply", None])
+    with Kernel() as kernel:
+        agent = adapter.agent("assistant", seed="seed", reply_to="missing")
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        kernel.register(agent)
+        assert kernel.step().restarted == ("assistant",)
+        assert agent.turns == 0
+        assert kernel.step().ran == ("assistant",)
+        assert adapter.requests == ["seed", "seed"]
+        assert agent.turns == 1
+
+
+@pytest.mark.parametrize("pre_step_failure", [False, True])
+def test_deferred_restart_rolls_back_the_timed_out_turn(pre_step_failure):
+    release = threading.Event()
+
+    class FailBeforeStep(SerialBackend):
+        fail_next = False
+
+        def run_tick(self, kernel, agents, inboxes, tick):
+            if self.fail_next:
+                self.fail_next = False
+                return [
+                    kernel._record_failure(agent, RuntimeError("backend failed"))
+                    for agent in agents
+                ]
+            return super().run_tick(kernel, agents, inboxes, tick)
+
+    class SlowPlatform(FakePlatform):
+        def invoke(self, request, turn):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                release.wait(5)
+            return None
+
+    adapter = SlowPlatform()
+    backend = FailBeforeStep()
+    with Kernel(backend=backend) as kernel:
+        agent = adapter.agent("assistant", seed="seed")
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        agent.step_timeout = 0.03
+        kernel.register(agent)
+        try:
+            assert kernel.step().restarted == ("assistant",)
+            release.set()
+            agent._abandoned.join(2)
+            assert not agent._abandoned.is_alive()
+            assert agent.turns == 1
+            if pre_step_failure:
+                backend.fail_next = True
+                assert kernel.step().restarted == ("assistant",)
+            assert kernel.step().ran == ("assistant",)
+            assert adapter.requests == ["seed", "seed"]
+            assert agent.turns == 1
+        finally:
+            release.set()
+            if isinstance(agent._abandoned, threading.Thread):
+                agent._abandoned.join(2)
+
+
+@pytest.mark.parametrize("backend", [SerialBackend, AsyncBackend])
+def test_timeout_before_platform_step_keeps_previous_turn(backend):
+    release = threading.Event()
+
+    class SlowStart(PlatformAgent):
+        def step(self, ctx):
+            if ctx.tick == 2:
+                release.wait(5)
+                return
+            super().step(ctx)
+
+    adapter = FakePlatform(replies=[None, None])
+    with Kernel(backend=backend()) as kernel:
+        agent = SlowStart("assistant", adapter, seed="seed", max_turns=2)
+        agent.restart_policy = RestartPolicy.ON_FAILURE
+        agent.step_timeout = 0.03
+        kernel.register(agent)
+        try:
+            assert kernel.step().ran == ("assistant",)
+            kernel.bus.post("user", "assistant", "next")
+            assert kernel.step().restarted == ("assistant",)
+            assert kernel.step().restarted == ("assistant",)
+            release.set()
+            agent._abandoned.join(2)
+            assert not agent._abandoned.is_alive()
+            assert kernel.step().ran == ("assistant",)
+            assert adapter.requests == ["seed", "next"]
+            assert agent.turns == 2
+            assert not agent.is_alive
+        finally:
+            release.set()
+            if isinstance(agent._abandoned, threading.Thread):
+                agent._abandoned.join(2)
 
 
 def test_a_sync_agent_refuses_an_awaitable_result():

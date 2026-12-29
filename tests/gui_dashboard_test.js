@@ -95,7 +95,61 @@ async function dashboard() {
   assert.equal(stateRequests, 1); // No accumulation of blocked state requests.
 }
 
-(process.argv[2] === "replay" ? replay() : dashboard()).catch((err) => {
+async function actionOverlap() {
+  const document = documentStub();
+  let resolveInitialState;
+  let stateRequests = 0;
+  const state = (tick) => ({
+    tick, agents: [], stop_reason: null, quiescent: false, backend: "test",
+    mailboxes: {}, reports: [], errors: [], integrations: [], policy: null,
+    audit: { enabled: false, healthy: true, events: [] },
+  });
+  const fetch = async (url, init = {}) => {
+    if (url === "/api/whoami") {
+      return new Response(JSON.stringify({ role: "operator", name: "test", auth: false }));
+    }
+    if (url === "/api/step") return new Response("{}");
+    if (url === "/api/state") {
+      stateRequests++;
+      if (stateRequests === 1) {
+        return new Promise((resolve) => { resolveInitialState = resolve; });
+      }
+      return new Response(JSON.stringify(state(2)));
+    }
+    assert.equal(url, "/api/approvals");
+    assert.equal(init.method, "GET");
+    return new Response(JSON.stringify({ approvals: [] }));
+  };
+  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const script = html.split("<script>")[1].split("</script>")[0];
+  const context = vm.createContext({
+    document, fetch, sessionStorage: { getItem: () => null },
+    setInterval: () => {},
+  });
+  vm.runInContext(script, context);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  await flush();
+  assert.equal(stateRequests, 1);
+
+  const actionPromise = vm.runInContext(
+    "action(document.getElementById('step'), async () => { " +
+      "await api('POST', '/api/step'); return 'stepped'; })",
+    context,
+  );
+  await actionPromise;
+  assert.equal(stateRequests, 1);
+
+  resolveInitialState(new Response(JSON.stringify(state(1))));
+  await flush();
+  await flush();
+  assert.equal(stateRequests, 2);
+  assert.equal(document.getElementById("tick").textContent, 2);
+}
+
+const scenario = process.argv[2];
+const run = scenario === "replay" ? replay
+  : scenario === "action-overlap" ? actionOverlap : dashboard;
+run().catch((err) => {
   console.error(err);
   process.exitCode = 1;
 });

@@ -531,9 +531,11 @@ class Worker(Agent):
 
 - A step that runs over `step_timeout` fails with `StepTimeout`, and the tick
   goes on without it: restart policy and `CHILD_FAILED` apply as for any other
-  failure. Python cannot kill a thread, so the abandoned step runs on in the
-  background, cut off from the kernel: from then on it can no longer send,
-  spawn or call through its context, though usage it records still counts. A
+  failure. A timeout must be positive and no greater than Python's
+  `threading.TIMEOUT_MAX`; invalid values are rejected at registration or
+  before a later step. Python cannot kill a thread, so the abandoned step runs
+  on in the background, cut off from the kernel: from then on it can no longer
+  send, spawn or call through its context, though usage it records still counts. A
   restarted agent first waits for that step to return, for up to
   `step_timeout`, and fails again if it does not. A new step then receives its
   own full timeout. If the timeout is cleared while the old step is still
