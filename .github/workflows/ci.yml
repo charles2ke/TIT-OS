@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+env:
+  PIP_CONSTRAINT: ${{ github.workspace }}/.github/build-constraints.txt
+  PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/build-constraints.txt
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -125,6 +129,15 @@ jobs:
           assert not missing, f"{wheel.name} lacks {sorted(missing)}"
           print(f"{wheel.name}: {len(names)} files")
           EOF
+      - name: Check downstream non-isolated sdist build
+        env:
+          PIP_CONSTRAINT: ""
+          PIP_BUILD_CONSTRAINT: ""
+        run: |
+          python -m venv "$RUNNER_TEMP/downstream"
+          "$RUNNER_TEMP/downstream/bin/python" -m pip install "setuptools==77.0.3" "build==1.6.1"
+          tar -xzf dist/titoos-*.tar.gz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/downstream/bin/python" -m build --no-isolation --outdir "$RUNNER_TEMP/downstream-dist" "$RUNNER_TEMP"/titoos-*/
       - name: Import the installed wheel
         run: |
           python -m venv "$RUNNER_TEMP/wheel"

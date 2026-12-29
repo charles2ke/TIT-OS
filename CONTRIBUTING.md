@@ -13,6 +13,8 @@ python -m pytest -q -W error::DeprecationWarning
 ```
 
 The test, lint and security tool versions are pinned in `pyproject.toml`.
+CI also constrains setuptools using `.github/build-constraints.txt`, including
+in isolated builds. Published build requirements retain a compatible minimum.
 To build the distribution locally:
 
 ```bash
