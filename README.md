@@ -1,5 +1,7 @@
 # TitoOS
 
+[![Sponsor](https://img.shields.io/badge/Sponsor-charles2ke-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/charles2ke)
+
 Operating System for Agents.
 
 TitoOS is a tiny, dependency-free kernel that runs agents cooperatively: it
