@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77.0.3"]
+requires = ["setuptools>=78.1.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -32,7 +32,10 @@ Issues = "https://github.com/charles2ke/TitoOS/issues"
 Security = "https://github.com/charles2ke/TitoOS/security/policy"
 
 [project.optional-dependencies]
-test = ["pytest>=9"]
+test = ["pytest==9.2.0"]
+lint = ["ruff==0.17.8"]
+security = ["pip==26.3.1", "pip-audit==2.10.1"]
+build = ["build==1.6.1", "setuptools==84.2.1"]
 
 [tool.setuptools.dynamic]
 version = { attr = "titoos.__version__" }
@@ -45,6 +48,12 @@ testpaths = ["tests"]
 markers = [
     "gpu: needs PyTorch or CuPy and a CUDA GPU; skipped without them",
 ]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 [tool.setuptools.package-data]
 "titoos" = ["py.typed"]

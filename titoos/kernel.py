@@ -12,7 +12,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
 from .agent import Agent, AgentState, Context, FunctionAgent, RestartPolicy
-from .backends import AsyncBackend, ExecutionBackend, SerialBackend, ThreadBackend
+from .backends import ExecutionBackend, SerialBackend, ThreadBackend
 from .bus import MessageBus, _Outbox
 from .integrations import Integration, IntegrationRegistry
 from .message import Message

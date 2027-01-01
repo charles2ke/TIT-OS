@@ -50,6 +50,7 @@ the CUDA backend uses PyTorch or CuPy only if you install one.
 - [GUI](#gui) · [Running in production](#running-in-production)
 - [Troubleshooting](#troubleshooting)
 - [Layout](#layout) · [Tests](#tests) · [License](#license)
+- [Contributing](CONTRIBUTING.md)
 
 ## Install
 
@@ -1191,6 +1192,37 @@ deployment, restarts and secrets. A checklist for running one as a service:
   `python -m titoos.gui` does both on `SIGTERM` as well as `Ctrl+C`.
 - **Read [CHANGELOG.md](CHANGELOG.md) before upgrading**, and report
   vulnerabilities as described in [SECURITY.md](SECURITY.md).
+
+### Configuration by environment
+
+TitoOS does not select dev, staging or production settings. Configure the
+hosting process separately in each environment; do not copy production keys
+into development or commit them to source. The command-line dashboard reads:
+
+| Variable | Use |
+| --- | --- |
+| `TITOOS_GUI_OPERATOR_TOKEN` | Operator access to the dashboard. |
+| `TITOOS_GUI_VIEWER_TOKEN` | Optional read-only dashboard access. |
+| `TITOOS_AUDIT_KEY` | Optional HMAC key for `--audit-log`; use at least 16 bytes. |
+
+Applications that sign snapshots should load their key from their own secret
+store. `TITOOS_SNAPSHOT_KEY` in examples is an application-defined variable,
+not one read automatically by TitoOS.
+
+### Project readiness scope
+
+| Checklist area | Status |
+| --- | --- |
+| Runtime dependencies | **N/A:** TitoOS has no runtime third-party dependencies. |
+| Dependency lockfile | **N/A for consumers:** locking an empty runtime dependency set adds no reproducibility; test, lint, audit and build tools are exact-version pinned in `pyproject.toml`, and Dependabot checks them weekly. |
+| CI, lint and tests | **In place:** pull requests run the supported Python test matrix, lint, dependency audit and package build. GPU-marked tests require CUDA hardware and are skipped on CPU-only runners; set `TITOOS_REQUIRE_GPU` on GPU runners to make missing hardware fail instead. |
+| Authentication, authorization and input validation | **In place:** dashboard roles, token authentication, TLS guidance, access policy, integration allowlists and bounded request parsing are covered in the documentation and tests. |
+| Dependency and code scanning | **In place:** CI runs `pip-audit`; GitHub Actions reports CodeQL and Dependabot automation as active. Repository owners must separately enable secret scanning and Dependabot alerts/security updates in repository settings; those settings cannot be enforced by package source. |
+| Secrets | **In place:** dashboard tokens and audit keys are read from the environment; deployment-specific secrets belong in the host's secret store. |
+| Observability and reliability | **In place:** audit events, Prometheus metrics, health/readiness endpoints, integration timeouts and clean shutdown are documented above and in the relevant API sections. |
+| Dev/staging/prod separation | **N/A in the library:** TitoOS is not a hosted service and has no deployment environments; the hosting application must provide isolated configuration and secrets. |
+| Release process | **In place:** version and changelog conventions are documented in [CONTRIBUTING.md](CONTRIBUTING.md); CI verifies reproducible wheel builds and builds both distribution formats. Publishing is intentionally maintainer-controlled; there is no automated package publishing workflow. Setuptools source archives include filesystem timestamps, so their archive bytes are not claimed to be reproducible. |
+| License and security policy | **In place:** see [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md). |
 
 ## Troubleshooting
 
