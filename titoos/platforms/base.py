@@ -423,14 +423,14 @@ class PlatformAgent(Agent):
         )
 
     def _finish(self, ctx: Context, result: Any, turn: PlatformTurn) -> None:
-        with ctx.kernel._lock:
-            if self._platform_session is not turn._session:
-                return
         try:
             for model, usage in self.adapter.usage(result, turn):
                 ctx.kernel._record_usage(self.name, model, usage)
         except Exception as exc:  # noqa: BLE001 - normalize the SDK's errors
             raise self._error("usage", exc) from exc
+        with ctx.kernel._lock:
+            if self._platform_session is not turn._session:
+                return
         try:
             replies = self.adapter.from_platform(result, turn)
         except PlatformError:

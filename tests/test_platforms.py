@@ -14,6 +14,7 @@ from titoos import (
     SerialBackend,
     StopReason,
     ThreadBackend,
+    Usage,
 )
 from titoos.platforms import (
     AsyncPlatformAgent,
@@ -406,6 +407,55 @@ def test_delivery_failure_rolls_back_a_completed_platform_turn():
         assert kernel.step().ran == ("assistant",)
         assert adapter.requests == ["seed", "seed"]
         assert agent.turns == 1
+
+
+@pytest.mark.parametrize("reuse", ["none", "same", "replacement"])
+def test_stale_platform_result_records_usage_without_replies_or_state(reuse):
+    started = threading.Event()
+    release = threading.Event()
+    translated = []
+
+    class SlowPlatform(FakePlatform):
+        def invoke(self, request, turn):
+            started.set()
+            release.wait(5)
+            return "late reply"
+
+        def usage(self, result, turn):
+            return [("model", Usage(1, 10, 5, 0.25))]
+
+        def from_platform(self, result, turn):
+            translated.append(result)
+            return super().from_platform(result, turn)
+
+    adapter = SlowPlatform()
+    with Kernel() as kernel:
+        agent = adapter.agent("assistant", seed="seed", reply_to="sink")
+        agent.step_timeout = 0.03
+        kernel.register(agent)
+        kernel.spawn("sink", collector([]))
+        try:
+            assert kernel.step().failed == ("assistant",)
+            assert started.is_set()
+            kernel.unregister("assistant")
+            if reuse == "same":
+                kernel.register(agent)
+            elif reuse == "replacement":
+                replacement = adapter.agent("assistant", seed="new")
+                kernel.register(replacement)
+            release.set()
+            agent._abandoned.join(2)
+            assert not agent._abandoned.is_alive()
+            assert kernel.usage == {"assistant": {"model": Usage(1, 10, 5, 0.25)}}
+            assert agent.turns == 0
+            assert translated == []
+            assert kernel.bus.pending("sink") == 0
+            if reuse == "replacement":
+                assert replacement.turns == 0
+        finally:
+            release.set()
+            if isinstance(agent._abandoned, threading.Thread):
+                agent._abandoned.join(2)
 
 
 @pytest.mark.parametrize("pre_step_failure", [False, True])
