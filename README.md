@@ -210,7 +210,9 @@ Threading does not change results. The scheduler guarantees:
   yet is settled once the tick's spawns are in, so a message to an agent that
   *another* agent spawns in the same tick always arrives. If the name is still
   unknown then, the sender fails with the `KeyError`, through
-  [supervision](#supervision); it cannot catch it inside `step()`.
+  [supervision](#supervision); it cannot catch it inside `step()`. A name
+  already present at the tick boundary refers to that mailbox for the whole
+  tick; if it is replaced, the message becomes a `recipient_gone` dead letter.
 
 A message posted straight to `kernel.bus` from inside `step()` bypasses all
 this: it lands ahead of the tick's `ctx.send` mail, in whatever order the

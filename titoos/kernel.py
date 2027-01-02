@@ -1062,7 +1062,8 @@ class Kernel:
         if paused:
             waiting.sort(key=order.__getitem__)
 
-        outboxes = {agent.name: _Outbox() for agent in scheduled}
+        recipients = self.bus._mailbox_identities()
+        outboxes = {agent.name: _Outbox(recipients) for agent in scheduled}
         self._outboxes = outboxes
         self._requests = {}
         try:

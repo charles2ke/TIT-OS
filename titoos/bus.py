@@ -17,8 +17,7 @@ from .message import BROADCAST, Message, _make_message
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .agent import _StepGuard
 
-#: Stands for the mailbox of a recipient that did not exist when the message
-#: was sent. It is looked up again at the tick barrier.
+#: Stands for a recipient to be looked up at the tick barrier.
 _UNRESOLVED: "deque[Message]" = deque(maxlen=0)
 
 
@@ -146,6 +145,10 @@ class MessageBus:
         with self._lock:
             return self._mailboxes.get(to, _UNRESOLVED)
 
+    def _mailbox_identities(self) -> dict[str, deque[Message]]:
+        with self._lock:
+            return dict(self._mailboxes)
+
     def _unknown_recipient(self, to: str) -> KeyError:
         with self._lock:
             known = ", ".join(sorted(self._mailboxes)) or "none"
@@ -157,11 +160,10 @@ class MessageBus:
         """Deliver ``messages`` in order, taking the lock once for the batch.
 
         The kernel uses this at the tick barrier for the messages agents sent
-        during the tick. A recipient that did not exist when the message was
-        sent is looked up now, so it does not matter which of two agents of a
-        tick ran first. A message whose recipient's mailbox was removed or
-        replaced since is not delivered. Broadcasts reach every mailbox other
-        than the sender's that exists *now*.
+        during the tick. A recipient absent at the tick boundary is looked up
+        now. A message whose boundary recipient's mailbox was removed or
+        replaced is not delivered. Broadcasts reach every mailbox other than
+        the sender's that exists *now*.
 
         Returns what could not be delivered, as ``(message, recipient,
         reason)`` with a reason of :class:`DeadLetter`.
@@ -299,11 +301,12 @@ class _Outbox:
     the order of a mailbox does not depend on which worker finished first.
     """
 
-    __slots__ = ("_lock", "_messages")
+    __slots__ = ("_lock", "_messages", "_recipients")
 
-    def __init__(self) -> None:
+    def __init__(self, recipients: dict[str, deque[Message]] | None = None) -> None:
         self._lock = threading.Lock()
         self._messages: list[tuple[Message, deque[Message] | None]] | None = []
+        self._recipients = recipients
 
     def stage(
         self,
@@ -320,6 +323,8 @@ class _Outbox:
             messages = self._messages
             if messages is None:
                 return False
+            if self._recipients is not None and message.to != BROADCAST:
+                recipient = self._recipients.get(message.to, _UNRESOLVED)
             if guard is None:
                 messages.append((message, recipient))
             else:

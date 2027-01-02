@@ -214,8 +214,10 @@ def test_staged_mail_is_not_delivered_to_a_replacement(max_workers):
         kernel.run(max_ticks=1)
 
     assert kernel.errors == []
-    assert [m.payload for m in kernel.bus.receive("worker")] == [
-        "news", "new", "also new"
+    assert [m.payload for m in kernel.bus.receive("worker")] == ["news"]
+    assert [(d.message.payload, d.reason) for d in kernel.dead_letters] == [
+        ("old", "recipient_gone"), ("new", "recipient_gone"),
+        ("also new", "recipient_gone"),
     ]
 
 
@@ -233,7 +235,38 @@ def test_staged_mail_is_not_delivered_after_mailboxes_are_loaded():
     kernel.run(max_ticks=1)
 
     assert kernel.errors == []
-    assert [m.payload for m in kernel.bus.receive("worker")] == ["new"]
+    assert kernel.bus.receive("worker") == []
+    assert [(d.message.payload, d.reason) for d in kernel.dead_letters] == [
+        ("old", "recipient_gone"), ("new", "recipient_gone")
+    ]
+
+
+def test_tick_recipients_stay_stable_while_a_name_is_removed_and_reused():
+    kernel = Kernel()
+
+    def sender(ctx):
+        if ctx.tick == 1:
+            ctx.send("worker", "before")
+            ctx.kernel.unregister("worker")
+            ctx.send("worker", "absent")
+            ctx.kernel.spawn("worker", lambda ctx: ctx.wait())
+            ctx.send("worker", "replacement")
+        else:
+            ctx.send("worker", "next tick")
+            ctx.exit()
+
+    kernel.spawn("sender", sender)
+    kernel.spawn("worker", lambda ctx: ctx.wait())
+    with kernel:
+        kernel.step()
+        assert kernel.bus.receive("worker") == []
+        assert [(d.message.payload, d.reason) for d in kernel.dead_letters] == [
+            ("before", "recipient_gone"),
+            ("absent", "recipient_gone"),
+            ("replacement", "recipient_gone"),
+        ]
+        kernel.step()
+        assert [m.payload for m in kernel.bus.receive("worker")] == ["next tick"]
 
 
 def test_a_context_kept_past_its_tick_still_sends():
