@@ -112,6 +112,11 @@
     </table>
   </section>
 
+  <section aria-labelledby="approvals-h">
+    <h2 id="approvals-h">Approvals</h2>
+    <ul class="list" id="approvals"></ul>
+  </section>
+
   <section aria-labelledby="mail-h">
     <h2 id="mail-h">Mailboxes</h2>
     <ul class="list" id="mailboxes"></ul>
@@ -120,7 +125,7 @@
   <section aria-labelledby="reports-h">
     <h2 id="reports-h">Tick reports</h2>
     <table>
-      <thead><tr><th class="num">Tick</th><th>Ran</th><th>Waiting</th><th>Failed</th><th>Restarted</th></tr></thead>
+      <thead><tr><th class="num">Tick</th><th>Ran</th><th>Waiting</th><th>Failed</th><th>Restarted</th><th>Paused</th></tr></thead>
       <tbody id="reports"></tbody>
     </table>
   </section>
@@ -154,6 +159,12 @@ const $ = (id) => document.getElementById(id);
 const TOKEN_KEY = "titoos.token";
 const OPERATOR_CONTROLS = ["step", "run", "max-ticks", "send-to", "send-payload", "send-button"];
 let role = null;
+// The approvals on the page, so a refresh leaves a half-typed reason alone.
+let shownApprovals = null;
+let approvalRefresh = 0;
+let approvalRendered = 0;
+let stateRefreshing = false;
+let stateRefreshPending = false;
 
 class AuthError extends Error {}
 
@@ -214,11 +225,14 @@ async function api(method, path, body) {
 
 function showLogin(message) {
   role = null;
+  approvalRendered = ++approvalRefresh;
   $("app").hidden = true;
   $("who").hidden = true;
   // Whoever signs in next must not see what the last user typed or did.
   show("", false);
   $("send-form").reset();
+  $("approvals").replaceChildren();
+  shownApprovals = null;
   $("login").hidden = false;
   $("login-status").textContent = message || "";
   $("token").focus();
@@ -253,6 +267,31 @@ async function signIn() {
 
 function names(list) { return list.length ? list.join(", ") : "-"; }
 
+function approvalItem(approval) {
+  const item = el("li");
+  item.append(el("b", approval.agent), el("span", " asks for ", "muted"), el("code", approval.key));
+  if (approval.summary) item.append(el("div", approval.summary));
+  if (Object.keys(approval.details).length) item.append(el("pre", JSON.stringify(approval.details, null, 2)));
+  if (!canOperate()) return item;
+  const controls = el("div", null, "controls");
+  const reason = el("input");
+  reason.placeholder = "reason (optional)";
+  reason.setAttribute("aria-label", `Reason for ${approval.id}`);
+  const decide = (label, granted) => {
+    const button = el("button", label);
+    button.type = "button";
+    button.setAttribute("aria-label", `${label} ${approval.id}`);
+    button.addEventListener("click", () => action(button, async () => {
+      await api("POST", "/api/approve", { id: approval.id, granted, reason: reason.value || null });
+      return `${granted ? "Approved" : "Denied"} ${approval.id}; ${approval.agent} continues at the next tick`;
+    }));
+    return button;
+  };
+  controls.append(reason, decide("Approve", true), decide("Deny", false));
+  item.append(controls);
+  return item;
+}
+
 function render(state) {
   $("tick").textContent = state.tick;
   const live = state.agents.filter((a) => a.alive).length;
@@ -284,7 +323,8 @@ function render(state) {
   fill($("reports"), state.reports.map((r) => {
     const row = el("tr");
     row.append(el("td", r.tick, "num"), el("td", names(r.ran)), el("td", names(r.waiting), "muted"),
-      el("td", names(r.failed), r.failed.length ? "error" : ""), el("td", names(r.restarted)));
+      el("td", names(r.failed), r.failed.length ? "error" : ""), el("td", names(r.restarted)),
+      el("td", names(r.paused)));
     return row;
   }), "No ticks run from this GUI yet.", "tr");
 
@@ -332,14 +372,54 @@ function render(state) {
   if ([...select.options].some((o) => o.value === current)) select.value = current;
 }
 
-async function refresh() {
-  if (role === null) return;
-  try {
-    render(await api("GET", "/api/state"));
-  } catch (err) {
-    if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
-    else show(`Refresh failed: ${err.message}`, true);
+function renderApprovals(approvals) {
+  const current = JSON.stringify(approvals);
+  if (current !== shownApprovals) {
+    fill($("approvals"), approvals.map(approvalItem), "Nothing is waiting for approval.");
+    shownApprovals = current;
   }
+}
+
+async function refreshApprovals() {
+  const sequence = ++approvalRefresh;
+  try {
+    const result = await api("GET", "/api/approvals");
+    if (role !== null && sequence > approvalRendered) {
+      approvalRendered = sequence;
+      renderApprovals(result.approvals);
+    }
+  } catch (err) {
+    if (sequence <= approvalRendered) return;
+    if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
+    else show(`Approval refresh failed: ${err.message}`, true);
+  }
+}
+
+async function refreshState(force = false) {
+  if (stateRefreshing) {
+    if (force) stateRefreshPending = true;
+    return;
+  }
+  stateRefreshing = true;
+  try {
+    do {
+      stateRefreshPending = false;
+      try {
+        render(await api("GET", "/api/state"));
+      } catch (err) {
+        if (err instanceof AuthError) signedOut("Your session ended. Sign in again.");
+        else show(`Refresh failed: ${err.message}`, true);
+      }
+    } while (stateRefreshPending && role !== null);
+  } finally {
+    stateRefreshing = false;
+  }
+}
+
+async function refresh(forceState = false) {
+  if (role === null) return;
+  refreshApprovals();
+  await refreshState(forceState);
 }
 
 async function action(button, fn) {
@@ -351,7 +431,7 @@ async function action(button, fn) {
     else show(err.message, true);
   } finally {
     button.disabled = !canOperate();
-    await refresh();
+    await refresh(true);
   }
 }
 

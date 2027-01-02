@@ -30,6 +30,7 @@ from .integrations.base import IntegrationError
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .integrations.base import IntegrationRegistry
     from .kernel import Kernel
+    from .usage import Usage
 
 _logger = logging.getLogger(__name__)
 
@@ -300,9 +301,13 @@ class Metrics:
         return family
 
     def _callback_counter(
-        self, name: str, help: str, fn: Callable[[], Any]  # noqa: A002
+        self,
+        name: str,
+        help: str,  # noqa: A002
+        fn: Callable[[], Any],
+        labels: Sequence[str] = (),
     ) -> None:
-        self._add(_Callback(name, help, fn, (), "counter"))
+        self._add(_Callback(name, help, fn, labels, "counter"))
 
 
 class _KernelInstruments:
@@ -325,16 +330,24 @@ class _KernelInstruments:
             buckets=TICK_BUCKETS,
         )
         steps = metrics.counter(
-            "titoos_agent_steps_total", "Agent steps run, by outcome.", ("outcome",)
+            "titoos_agent_steps_total",
+            "Agent steps run, by outcome (ok, failed, or paused for an approval).",
+            ("outcome",),
         )
         self.steps_ok = steps.labels("ok")
         self.steps_failed = steps.labels("failed")
+        self.steps_paused = steps.labels("paused")
         self.restarts = metrics.counter(
             "titoos_agent_restarts_total", "Agents restarted by their supervisor."
         )
         self.sent = metrics.counter(
             "titoos_messages_sent_total",
             "Messages agents sent during ticks; a broadcast counts once.",
+        )
+        self.dead_letters = metrics.counter(
+            "titoos_dead_letters_total",
+            "Messages that no agent will handle, by reason.",
+            ("reason",),
         )
         self.calls = metrics.counter(
             "titoos_integration_calls_total",
@@ -361,6 +374,35 @@ class _KernelInstruments:
             kernel.bus.pending_total,
         )
         metrics.gauge(
+            "titoos_approvals_pending",
+            "Agents paused until an approval is granted or denied.",
+            lambda: len(kernel.approvals),
+        )
+        metrics._callback_counter(
+            "titoos_model_calls_total",
+            "Model calls agents reported.",
+            lambda: _usage(kernel, lambda usage: usage.calls),
+            ("agent", "model"),
+        )
+        metrics._callback_counter(
+            "titoos_model_input_tokens_total",
+            "Input tokens agents reported.",
+            lambda: _usage(kernel, lambda usage: usage.input_tokens),
+            ("agent", "model"),
+        )
+        metrics._callback_counter(
+            "titoos_model_output_tokens_total",
+            "Output tokens agents reported.",
+            lambda: _usage(kernel, lambda usage: usage.output_tokens),
+            ("agent", "model"),
+        )
+        metrics._callback_counter(
+            "titoos_model_cost_total",
+            "Model cost agents reported, in the currency they use.",
+            lambda: _usage(kernel, lambda usage: usage.cost),
+            ("agent", "model"),
+        )
+        metrics.gauge(
             "titoos_build_info",
             "The running TitoOS version.",
             lambda: {(__version__,): 1},
@@ -377,13 +419,17 @@ class _KernelInstruments:
             lambda: None if kernel.audit is None else kernel.audit.sink_errors,
         )
 
-    def tick(self, seconds: float, ok: int, failed: int, restarted: int, sent: int) -> None:
+    def tick(
+        self, seconds: float, ok: int, failed: int, paused: int, restarted: int, sent: int
+    ) -> None:
         self.ticks.inc()
         self.tick_seconds.observe(seconds)
         if ok:
             self.steps_ok.inc(ok)
         if failed:
             self.steps_failed.inc(failed)
+        if paused:
+            self.steps_paused.inc(paused)
         if restarted:
             self.restarts.inc(restarted)
         if sent:
@@ -409,6 +455,16 @@ class _KernelInstruments:
         self.calls.labels(name, operation, outcome).inc()
         if seconds is not None:
             self.call_seconds.labels(name, operation).observe(seconds)
+
+
+def _usage(
+    kernel: "Kernel", value: "Callable[[Usage], float]"
+) -> dict[tuple[str, str], float]:
+    return {
+        (agent, model): value(usage)
+        for agent, models in kernel.usage.items()
+        for model, usage in models.items()
+    }
 
 
 def _agent_states(kernel: "Kernel") -> Mapping[str, int]:

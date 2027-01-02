@@ -19,6 +19,7 @@ others can write, and verify them on load::
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -28,8 +29,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Union
 
 from .agent import Agent, AgentState
+from .approvals import Approval
 from .audit import _key_bytes
 from .message import Message
+from .usage import Usage
 
 #: Builds a bare agent of a given kind for a given name. The kernel restores
 #: its state afterwards, so the factory must not need the saved data.
@@ -125,6 +128,10 @@ class Snapshot:
     agents: tuple[AgentRecord, ...]
     mailboxes: Mapping[str, tuple[Message, ...]] = field(default_factory=dict)
     version: int = SNAPSHOT_VERSION
+    #: The approvals agents wait for, or have been given but not yet used.
+    approvals: tuple[Approval, ...] = ()
+    #: Recorded model usage, by agent and model.
+    usage: Mapping[str, Mapping[str, Usage]] = field(default_factory=dict)
 
     def to_dict(
         self, *, key: bytes | str | None = None, key_id: str | None = None
@@ -145,6 +152,13 @@ class Snapshot:
                 for name, messages in self.mailboxes.items()
             },
         }
+        if self.approvals:
+            data["approvals"] = [approval.to_dict() for approval in self.approvals]
+        if self.usage:
+            data["usage"] = {
+                agent: {model: usage.to_dict() for model, usage in models.items()}
+                for agent, models in self.usage.items()
+            }
         if key is None:
             if key_id is not None:
                 raise ValueError("key_id names a signing key, but no key was given")
@@ -184,6 +198,11 @@ class Snapshot:
                 for name, messages in (data.get("mailboxes") or {}).items()
             },
             version=version,
+            approvals=tuple(Approval.from_dict(a) for a in data.get("approvals") or ()),
+            usage={
+                agent: {model: Usage.from_dict(u) for model, u in models.items()}
+                for agent, models in (data.get("usage") or {}).items()
+            },
         )
 
     def to_json(
@@ -216,6 +235,8 @@ class Snapshot:
         old file or the new one, never half of one. The file is created
         readable by its owner only. ``key`` and ``key_id`` sign it as for
         :meth:`to_dict`; other keyword arguments go to :func:`json.dumps`.
+        Directory syncing is best effort where unsupported. Other sync errors
+        propagate, even though the new file may already have been renamed.
         """
         text = self.to_json(key=key, key_id=key_id, **kwargs)
         _write_atomically(os.fspath(path), text.encode("utf-8"))
@@ -287,7 +308,8 @@ def _verify(data: Mapping[str, Any], key: SnapshotKey) -> None:
 
 
 def _write_atomically(path: str, data: bytes) -> None:
-    directory = os.path.dirname(os.path.abspath(path))
+    directory = os.path.realpath(os.path.dirname(path) or os.curdir)
+    path = os.path.join(directory, os.path.basename(path))
     fd, temporary = tempfile.mkstemp(
         prefix=f".{os.path.basename(path)}.", suffix=".tmp", dir=directory
     )
@@ -301,12 +323,29 @@ def _write_atomically(path: str, data: bytes) -> None:
         with contextlib.suppress(OSError):
             os.unlink(temporary)
         raise
-    # Make the rename itself durable. Best effort: not every platform or
-    # filesystem lets a directory be opened and synced.
+    # Make the rename itself durable where directory syncing is supported.
+    _fsync_directory(directory)
+
+
+def _fsync_directory(directory: str) -> None:
+    """Sync a directory where supported; unsupported syncs are best-effort."""
     if os.name == "posix":
-        with contextlib.suppress(OSError):
+        unsupported = {
+            getattr(errno, name)
+            for name in ("EINVAL", "ENOSYS", "ENOTSUP", "EOPNOTSUPP")
+            if hasattr(errno, name)
+        }
+        try:
             dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        except OSError as exc:
+            if exc.errno not in unsupported:
+                raise
+        else:
             try:
-                os.fsync(dir_fd)
+                try:
+                    os.fsync(dir_fd)
+                except OSError as exc:
+                    if exc.errno not in unsupported:
+                        raise
             finally:
                 os.close(dir_fd)

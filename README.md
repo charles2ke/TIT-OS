@@ -15,13 +15,17 @@ things a multi-agent system otherwise has to reinvent:
 - **Message passing.** Mailboxes, direct sends and broadcasts, routed by the
   kernel rather than by agents holding references to each other.
 - **Supervision.** A failing agent is isolated, optionally restarted with its
-  mail intact, and its parent is told when it gives up.
+  mail intact, and its parent is told when it gives up. Step timeouts and
+  mailbox limits fail the agent that breaks them, not the kernel.
 - **Persistence.** Snapshot the kernel's tick and lifecycle state, pending
-  mailboxes and opted-in agent data at a tick boundary, and restore it later.
+  mailboxes and opted-in agent data at a tick boundary, and restore it later,
+  or have the kernel checkpoint itself and resume after a crash.
+- **Human approval.** An agent can ask a person before it acts, and pauses
+  until someone decides, while the other agents carry on.
 - **Sandboxed side effects.** HTTP, files, shell and clock drivers that are
   default-deny and installed by the operator, not by the agent.
-- **Foreign agents.** Adapters run agents written for other frameworks as
-  ordinary agents here.
+- **Foreign agents.** Adapters run LangGraph graphs, OpenAI Agents SDK agents,
+  CrewAI crews, and agents you bridge yourself, as ordinary agents here.
 - **MCP servers and A2A agents.** Agents use the tools, resources and prompts
   of Model Context Protocol servers and message remote agents over
   Agent2Agent (A2A), and a remote A2A agent can join the bus as a local one.
@@ -31,11 +35,13 @@ things a multi-agent system otherwise has to reinvent:
   step, run and message the kernel by hand. [Try a recording of
   it](https://charles2ke.github.io/TIT-OS/) in your browser.
 - **Production controls.** A per-agent access policy over integrations, a
-  hash-chained audit trail, Prometheus metrics, signed snapshots, and dashboard
-  sign-in with roles, TLS and health probes.
+  hash-chained audit trail, Prometheus metrics, model usage per agent,
+  OpenTelemetry tracing, signed snapshots, and dashboard sign-in with roles,
+  TLS and health probes.
 
-Requires Python 3.11+ and nothing else; the test extra pulls in `pytest`, and
-the CUDA backend uses PyTorch or CuPy only if you install one.
+Requires Python 3.11+ and nothing else. Tracing and the framework adapters need
+an [extra](#install), and the CUDA backend uses PyTorch or CuPy only if you
+install one.
 
 ## Contents
 
@@ -43,10 +49,11 @@ the CUDA backend uses PyTorch or CuPy only if you install one.
 - [Blocking and quiescence](#blocking-and-quiescence)
 - [Multi-threading](#multi-threading) · [Async execution](#async-execution) · [CUDA](#cuda)
 - [Verified hardware](#verified-hardware) · [Trainium and AWS Neuron](#trainium-and-aws-neuron) · [AWS AI Factories](#aws-ai-factories)
-- [Supervision](#supervision) · [Persistence](#persistence)
+- [Supervision](#supervision) · [Resource limits](#resource-limits) · [Human approval](#human-approval)
+- [Persistence](#persistence) · [Automatic checkpoints](#automatic-checkpoints)
 - [Integrations](#integrations) · [MCP servers](#mcp-servers) · [A2A agents](#a2a-agents)
-- [Agent platforms](#agent-platforms) · [Remote A2A agents](#remote-a2a-agents)
-- [Access policy](#access-policy) · [Audit trail](#audit-trail) · [Metrics](#metrics)
+- [Agent platforms](#agent-platforms) · [LangGraph, OpenAI Agents and CrewAI](#langgraph-openai-agents-and-crewai) · [Remote A2A agents](#remote-a2a-agents)
+- [Access policy](#access-policy) · [Audit trail](#audit-trail) · [Metrics](#metrics) · [Model usage](#model-usage) · [Tracing](#tracing)
 - [GUI](#gui) · [Running in production](#running-in-production)
 - [Troubleshooting](#troubleshooting)
 - [Layout](#layout) · [Tests](#tests) · [License](#license)
@@ -55,8 +62,17 @@ the CUDA backend uses PyTorch or CuPy only if you install one.
 
 ```bash
 pip install -e .            # the library
-pip install -e ".[test]"    # plus pytest, to run the suite
+pip install -e ".[test]"    # plus what the test suite needs
 ```
+
+Optional extras: `otel` ([tracing](#tracing)), and `langgraph`,
+`openai-agents` and `crewai` ([adapters](#langgraph-openai-agents-and-crewai)).
+
+TitoOS is not on PyPI yet. `.github/workflows/publish.yml` uploads a release
+there when a GitHub release tagged `v<version>` is published, once the
+project's owner has set up `titoos` on PyPI with this repository, that workflow
+and the `pypi` environment as a
+[trusted publisher](https://docs.pypi.org/trusted-publishers/).
 
 ## Usage
 
@@ -116,13 +132,15 @@ class Counter(Agent):
 | --- | --- |
 | `Kernel` | Registers agents and runs one `step()` per runnable agent per tick. |
 | `Agent` / `FunctionAgent` | A unit of work; implement `step(ctx)` or wrap a callable. |
-| `Context` | Per-tick handle: `tick`, `inbox`, `send`, `broadcast`, `spawn`, `wait`, `exit`. |
+| `Context` | Per-tick handle: `tick`, `inbox`, `send`, `broadcast`, `spawn`, `wait`, `exit`, `call`, `request_approval`, `record_usage`. |
 | `MessageBus` | Mailboxes and routing, including `BROADCAST` delivery. |
-| `TickReport` | Which agents ran, failed, waited or were restarted during a tick. |
+| `TickReport` | Which agents ran, failed, waited, were restarted or paused for approval during a tick. |
 | `StopReason` | Why `run()` stopped: `FINISHED`, `QUIESCENT`, or `MAX_TICKS`. |
 | `ExecutionBackend` | How a tick's agents run: `SerialBackend`, `ThreadBackend`, `AsyncBackend`, `CudaBackend`. |
 | `RestartPolicy` | What happens when an agent raises: `NEVER` or `ON_FAILURE`. |
 | `Snapshot` | A consistent, serializable picture of the kernel between ticks. |
+| `Checkpointer` | Saves a snapshot to a `CheckpointStore` as the kernel runs. |
+| `Approval` | A request for a person's decision, and the decision. |
 | `Integration` | A driver for the world outside the kernel: HTTP, files, processes, time, MCP servers, A2A agents. |
 | `PlatformAdapter` | A bridge in the other direction: an agent from another framework, scheduled here. |
 
@@ -190,13 +208,17 @@ Threading does not change results. The scheduler guarantees:
 - **Failures stay isolated.** An agent raising in a worker thread is marked
   `FAILED` and recorded in `kernel.errors` like in serial mode.
 
-Known limitation: `ctx.send` checks that its recipient exists when it is
-called, so a message to an agent that *another* agent spawns during the same
-tick only succeeds if the spawn happened first, which across worker threads
-depends on timing. Have the spawning agent send it, or send on the next tick.
-A message posted straight to `kernel.bus` from inside `step()` bypasses this:
-it lands ahead of the tick's `ctx.send` mail, in whatever order the workers
-posted it.
+- **Recipients are resolved at the barrier.** `ctx.send` to a name nobody has
+  yet is settled once the tick's spawns are in, so a message to an agent that
+  *another* agent spawns in the same tick always arrives. If the name is still
+  unknown then, the sender fails with the `KeyError`, through
+  [supervision](#supervision); it cannot catch it inside `step()`. A name
+  already present at the tick boundary refers to that mailbox for the whole
+  tick; if it is replaced, the message becomes a `recipient_gone` dead letter.
+
+A message posted straight to `kernel.bus` from inside `step()` bypasses all
+this: it lands ahead of the tick's `ctx.send` mail, in whatever order the
+workers posted it.
 
 `MessageBus` is thread-safe, and `ctx.send`, `ctx.broadcast`, and `ctx.spawn`
 may all be called from worker threads. Agents that share their own mutable
@@ -496,6 +518,96 @@ never depend on worker timing. All restarts for a tick are applied before any
 escalation is sent, so a parent that failed and was restarted in the same tick
 as its child is still notified.
 
+### Resource limits
+
+By default a step may take as long as it likes and a mailbox may grow without
+bound. Limits are attributes of the agent:
+
+```python
+from titoos import Agent, MailboxOverflow, RestartPolicy
+
+class Worker(Agent):
+    step_timeout = 30.0                             # seconds
+    max_mailbox = 100                               # messages
+    mailbox_overflow = MailboxOverflow.DEAD_LETTER  # default: FAIL_SENDER
+    restart_policy = RestartPolicy.ON_FAILURE
+```
+
+- A step that runs over `step_timeout` fails with `StepTimeout`, and the tick
+  goes on without it: restart policy and `CHILD_FAILED` apply as for any other
+  failure. A timeout must be positive and no greater than Python's
+  `threading.TIMEOUT_MAX`; invalid values are rejected at registration or
+  before a later step. Python cannot kill a thread, so the abandoned step runs
+  on in the background, cut off from the kernel: from then on it can no longer
+  send, spawn or call through its context, though usage it records still counts. A
+  restarted agent first waits for that step to return, for up to
+  `step_timeout`, and fails again if it does not. A new step then receives its
+  own full timeout. If the timeout is cleared while the old step is still
+  active, the retry fails immediately rather than running concurrently.
+  The restart hook is deferred until the abandoned step finishes, before
+  the next attempt. With a timeout, the hook shares the retry's time limit;
+  if it overruns, it continues in the background and must finish before
+  another retry. Explicit snapshots are rejected and automatic checkpoints
+  are deferred until that pending reset completes.
+  Under `AsyncBackend` the step is cancelled, but
+  a coroutine that blocks the event loop cannot be timed out. `CudaBackend`
+  rejects agents with a step timeout, since abandoned GPU work could outlive
+  the tick barrier.
+  Cancelling the async scheduler also revokes a timed synchronous step's
+  context and tracks surviving work for snapshots and retries. A worker
+  that observes cancellation before invoking the step skips it; an
+  already-started synchronous step cannot be interrupted.
+- A message to an agent that already has `max_mailbox` messages waiting fails
+  its sender with `MailboxFull`, or, with `DEAD_LETTER`, is dropped as a dead
+  letter. `kernel.bus.send()` from outside a step raises `MailboxFull`. Mail
+  put back after a failed step and `CHILD_FAILED` notices are always accepted.
+
+`kernel.dead_letters` holds the last 1000 messages that could not be delivered,
+each with a reason: `unknown_recipient`, `recipient_gone`,
+`recipient_finished`, `recipient_failed` or `mailbox_full`. They are also
+counted in the metrics and audited, without their payload. They are not part of
+snapshots.
+
+## Human approval
+
+An agent asks for approval in the middle of a step:
+
+```python
+def deployer(ctx):
+    approval = ctx.request_approval(
+        "deploy", "Deploy v2 to production?", {"version": "v2"}
+    )
+    if approval:                        # false when denied
+        ctx.send("releaser", "deploy v2")
+    ctx.exit()
+```
+
+The first call ends the step and pauses the agent; the other agents keep
+ticking, and if nothing else is left to do, `run()` stops with `QUIESCENT`.
+Someone then decides, in the [dashboard](#gui) or from code:
+
+```python
+kernel.run()
+for approval in kernel.approvals:       # those still pending
+    print(approval.id, approval.summary, approval.details)
+    kernel.approve(approval.id, approver="alice", reason="reviewed")
+    # or kernel.deny(...)
+kernel.run()
+```
+
+- **The step runs again from the start** once decided, with the same mail, and
+  this time `request_approval` returns the decision. What the paused attempt
+  sent is discarded, but other side effects are not undone, so ask before
+  acting.
+- A decision belongs to one key, summary and details: if the agent asks for
+  something else on the second run, it is a new request. It is used up when the
+  step completes, and survives a crash and restart of the step until then.
+- `details` must be JSON-serializable. Pending requests, and decisions not yet
+  used, are part of snapshots.
+- The audit trail records who asked and who decided (`approver`), with the
+  key, but not the summary, details or reason. `approver` is whatever the
+  caller says; the dashboard uses the name of the signed-in token.
+
 ## Persistence
 
 A tick boundary is the only moment when no agent is mid-execution and no message
@@ -519,7 +631,8 @@ restored.run()
 
 A snapshot holds the tick number, every agent's lifecycle state, parent link,
 restart count and saved data, plus all pending messages. `snapshot()` raises if
-called while agents are running, e.g. from inside a `step()`.
+called while agents are running, e.g. from inside a `step()` or while an
+abandoned timed-out step is still active.
 
 Behaviour cannot be serialized, so `restore()` takes factories mapping each
 recorded `kind` (the class name) to a callable building a bare agent of that
@@ -560,6 +673,54 @@ restored = Kernel.restore(snapshot, {"Accumulator": Accumulator})
 - A signature shows who wrote a snapshot, not that it is the latest: an older,
   validly signed snapshot still loads. Track which one is current if replaying
   an old one matters.
+
+### Automatic checkpoints
+
+A `Checkpointer` saves a snapshot to a store as the kernel runs, and
+`Kernel.resume()` picks up from the latest one, or starts afresh when there is
+none. Run the same code on every start:
+
+```python
+from titoos import Checkpointer, Kernel, SQLiteCheckpointStore
+
+checkpointer = Checkpointer(
+    SQLiteCheckpointStore("titoos.db"),         # or FileCheckpointStore("checkpoints")
+    every=1,                                    # ticks
+    key=os.environ["TITOOS_SNAPSHOT_KEY"],      # optional: sign and verify
+)
+kernel = Kernel.resume(
+    checkpointer,
+    {"Accumulator": Accumulator},               # as for restore()
+    setup=lambda kernel: kernel.register(Accumulator("total")),
+)
+kernel.run()
+```
+
+`setup` runs only when there is no checkpoint. Install integrations after
+`resume()`, on every start; they are not part of snapshots.
+
+- After a crash the kernel continues from the last saved tick boundary, with
+  mailboxes, restart counts and approvals intact. The interrupted tick runs
+  again, so its side effects outside the kernel may happen twice.
+- `every=N` saves after every Nth tick, and also when `run()` stops. Messages
+  posted and approvals decided between ticks are saved with the next
+  checkpoint; call `kernel.checkpoint()` to save them at once.
+- If a timed-out step is still running, automatic saves are deferred until the
+  next safe checkpoint boundary. `checkpointer.checkpoint_deferred` reports
+  this durability gap and a warning is logged; an explicit
+  `kernel.checkpoint()` still raises.
+- Stores keep the last 5 checkpoints (`keep=`, or `None` for all). A
+  checkpoint that fails verification raises `SnapshotIntegrityError`; an older
+  one is never used in its place.
+- On POSIX, `FileCheckpointStore` syncs all ancestors of its resolved directory
+  when opened. Directory sync errors propagate, including permission errors on
+  ancestors; filesystems that do not support directory syncing are best effort.
+- A new `Kernel(checkpoint=...)` refuses a store that already has checkpoints
+  with `CheckpointError` at construction, before agents run. Give each kernel
+  its own store.
+- For another database, such as Postgres or Redis, subclass `CheckpointStore`:
+  `save(tick, data)`, `load(tick)` and `ticks()`. TitoOS ships only the file
+  and SQLite stores.
 
 ## Integrations
 
@@ -820,13 +981,14 @@ it sees: the kernel fixes both at the tick barrier, hands it that turn's mail,
 and puts whatever comes back on the bus — which is what keeps a run
 reproducible even though the reasoning happens in someone else's library.
 
-An adapter answers three questions, and only `invoke` is usually needed:
+An adapter answers these questions, and only `invoke` is usually needed:
 
 | Hook | Question |
 | --- | --- |
 | `to_platform(turn)` | What does this turn's mail look like to the platform? |
 | `invoke(request, turn)` / `ainvoke(...)` | How is the platform actually run? |
 | `from_platform(result, turn)` | Which messages should the result put on the bus? |
+| `usage(result, turn)` | Which model calls did it make? Yields `(model, Usage)` for [model usage](#model-usage). |
 
 The defaults pass a lone payload through untouched, hand a multi-message turn
 over as a list, and reply to the sender with whatever came back. Return
@@ -844,7 +1006,9 @@ Anything the SDK raises is normalised into `PlatformError` — a subclass of
 exactly as they do for any other agent. `save_state()`/`load_state()` on the
 adapter map onto the platform's conversation state where it has one; the
 default saves nothing rather than restoring into a subtly different
-conversation.
+conversation. Adapters shared by multiple agents can override
+`save_agent_state(name)` and `load_agent_state(name, data)` to save each
+agent's state separately; by default these delegate to the adapter-wide hooks.
 
 ### Async SDKs
 
@@ -870,6 +1034,44 @@ Adapters for real frameworks import their SDK lazily through
 `require("package", extra="...")`, which raises `MissingDependency` naming the
 extra to install. TitoOS itself stays dependency-free, and `import titoos`
 never imports the platform layer at all.
+
+### LangGraph, OpenAI Agents and CrewAI
+
+| Name | Adapter | Install |
+| --- | --- | --- |
+| `"langgraph"` | `LangGraphAdapter(graph, name)` | `pip install -e ".[langgraph]"` |
+| `"openai-agents"` | `OpenAIAgentsAdapter(agent, name)` | `pip install -e ".[openai-agents]"` |
+| `"crewai"` | `CrewAIAdapter(crew, name)` | `pip install -e ".[crewai]"` |
+
+```python
+from titoos import Kernel
+from titoos.platforms import create_platform
+
+kernel = Kernel()
+kernel.register(create_platform("langgraph", graph, name="planner").agent("planner"))
+```
+
+- **LangGraph** takes a compiled graph whose state has a `messages` key
+  (`messages_key=` for another). It remembers earlier turns only if the graph
+  has a LangGraph checkpointer, and that memory lives there, not in kernel
+  snapshots.
+- **OpenAI Agents** keeps the conversation per kernel agent and saves it in
+  snapshots; `remember=False` starts each turn afresh. `run_options=` is passed
+  to the SDK's runner.
+- **CrewAI** kicks the crew off with the mail as its `message` input
+  (`input_key=` for another).
+- A LangGraph `interrupt()` and the OpenAI SDK's own tool approvals raise
+  `PlatformError`: use [`ctx.request_approval`](#human-approval) in a kernel
+  agent instead.
+- All three record token counts as [model usage](#model-usage), but not cost.
+- OpenAI Agents reports run-wide totals under the combined names of the models
+  participating in the run; it does not allocate those totals per model.
+- LangGraph and OpenAI Agents take `is_async=True`, for `AsyncBackend`.
+- A turn that fails and is restarted is sent to the framework again, so a
+  framework that keeps its own memory may see the same message twice.
+
+CI tests each adapter against the real SDK with a fake model; none has been run
+against a live model provider.
 
 ### Remote A2A agents
 
@@ -951,6 +1153,9 @@ audit.close()                       # the kernel never closes it
 | `agent.registered` | An agent is registered; the actor is the agent that spawned it, or `operator`. |
 | `agent.failed`, `agent.done` | A step raised (with whether the agent was restarted), or an agent finished. |
 | `integration.call` | Any integration call, with outcome `ok`, `error` or `denied`. |
+| `approval.requested`, `approval.decided` | An agent asked for approval; someone decided, with outcome `ok` or `denied`. The actor of a decision is the approver. |
+| `approval.decision_discarded` | A decision was audited, but the request was withdrawn or replaced before it could be applied. |
+| `message.dead_lettered` | A message could not be delivered, with the reason. |
 | `kernel.restored` | `Kernel.restore()` rebuilt a kernel: one event, not one per agent. |
 | `gui.step`, `gui.run`, `gui.send`, `gui.snapshot` | Someone used the dashboard; the actor is their token's name, or `anonymous` without sign-in. |
 | `gui.auth_failed`, `gui.forbidden` | A request to the dashboard carried a wrong token, or one without the role it needed. |
@@ -1012,11 +1217,15 @@ text = metrics.render()             # serve with titoos.metrics.CONTENT_TYPE
 | --- | --- | --- |
 | `titoos_ticks_total` | counter | |
 | `titoos_tick_duration_seconds` | histogram | |
-| `titoos_agent_steps_total` | counter | `outcome`: `ok`, `failed` |
+| `titoos_agent_steps_total` | counter | `outcome`: `ok`, `failed`, `paused` |
 | `titoos_agent_restarts_total` | counter | |
 | `titoos_messages_sent_total` | counter | |
+| `titoos_dead_letters_total` | counter | `reason` |
 | `titoos_integration_calls_total` | counter | `integration`, `operation`, `outcome`: `ok`, `error`, `denied` |
 | `titoos_integration_call_duration_seconds` | histogram | `integration`, `operation` |
+| `titoos_model_calls_total`, `titoos_model_cost_total` | counter | `agent`, `model` |
+| `titoos_model_input_tokens_total`, `titoos_model_output_tokens_total` | counter | `agent`, `model` |
+| `titoos_approvals_pending` | gauge | |
 | `titoos_tick`, `titoos_mailbox_messages` | gauge | |
 | `titoos_agents` | gauge | `state` |
 | `titoos_audit_healthy` | gauge | |
@@ -1030,6 +1239,49 @@ series without bound. The two audit series appear when the kernel has an audit
 log. Add your own series to the same registry with `metrics.counter()`,
 `metrics.histogram()` and `metrics.gauge()`. A registry describes one kernel;
 give each kernel its own.
+
+### Model usage
+
+The kernel does not see model calls, so agents report them:
+
+```python
+def writer(ctx):
+    answer = call_model(ctx.inbox)
+    ctx.record_usage("my-model", input_tokens=1200, output_tokens=350, cost=0.0042)
+```
+
+`kernel.usage` adds them up as `{agent: {model: Usage}}`, with `calls`,
+`input_tokens`, `output_tokens` and `cost`. Usage counts even if the step then
+fails, and is kept in snapshots. `cost` is in whatever currency you
+report; TitoOS has no price list. Agent and model names become metric labels,
+so avoid generating them without bound.
+
+## Tracing
+
+With the `otel` extra, the kernel emits OpenTelemetry spans:
+
+```python
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from titoos import Kernel, Tracing
+
+provider = TracerProvider()
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+kernel = Kernel(tracing=Tracing(provider))      # default: the global provider
+...
+provider.shutdown()                             # sends what is still buffered
+```
+
+| Span | Attributes |
+| --- | --- |
+| `titoos.tick` | `titoos.tick`, `titoos.agents.ran`, `titoos.agents.failed` |
+| `titoos.agent.step`, inside the tick | `titoos.agent.name`, `titoos.tick`, `titoos.outcome` (`ok`, `failed`, `paused`), `titoos.agent.restarted`, `error.type` |
+| `titoos.integration.call`, inside the step | `titoos.agent.name`, `titoos.integration.name`, `titoos.integration.operation`, `titoos.outcome` (`ok`, `error`, `denied`), `error.type` |
+
+Spans never carry payloads, call arguments, results or exception messages. The
+step's span is current while the agent runs, so spans from other instrumented
+libraries nest under it, and those may carry more.
 
 ## GUI
 
@@ -1061,10 +1313,11 @@ with KernelGUI(kernel, port=8765).start() as gui:   # port=0 picks a free port
 ```
 
 The page shows the tick, stop reason, every agent's state, parent, restarts and
-pending mail, the contents of each mailbox, recent tick reports,
+pending mail, the contents of each mailbox, pending approvals, recent tick
+reports,
 `kernel.errors`, the installed integrations, the access policy and the latest
-audit events. Its controls step the kernel, run it for N ticks, and post a
-message (or a `*` broadcast) onto the bus. Payloads typed as JSON are sent as
+audit events. Its controls step the kernel, run it for N ticks, approve or deny
+what agents ask for, and post a message (or a `*` broadcast) onto the bus. Payloads typed as JSON are sent as
 JSON; anything else is sent as text.
 
 The page is a thin client over a JSON API that scripts can use too:
@@ -1078,6 +1331,7 @@ The page is a thin client over a JSON API that scripts can use too:
 | `POST /api/step` | operator | Runs one tick; returns its `TickReport`. |
 | `POST /api/run` | operator | Body `{"max_ticks": N}` (at most 10 000); returns the reports and stop reason. |
 | `POST /api/send` | operator | Body `{"to": "...", "payload": ..., "metadata": {...}}`. |
+| `POST /api/approve` | operator | Body `{"id": "...", "granted": true, "reason": "..."}`; the approver is the token's name, or `anonymous` without sign-in. |
 | `GET /healthz` | | Liveness: `200` while the server answers. |
 | `GET /readyz` | | Readiness: `503` while an audit sink or a `checks=` callable is failing. |
 
@@ -1174,6 +1428,10 @@ deployment, restarts and secrets. A checklist for running one as a service:
 
 - **Limit what agents can reach.** Install only the integrations agents need,
   with the narrowest allowlists, and give the kernel an `AccessPolicy`.
+- **Set `step_timeout` and `max_mailbox`** on agents that call slow services or
+  receive mail from many others.
+- **Checkpoint** with a `Checkpointer` and start with `Kernel.resume()`, so a
+  restarted process carries on where it stopped.
 - **Keep an audit trail** in a keyed `JsonLinesAuditSink`, send a copy off the
   host (`LoggingAuditSink` into your log pipeline), and run
   `verify_audit_trail` on a schedule.
@@ -1200,7 +1458,10 @@ deployment, restarts and secrets. A checklist for running one as a service:
 | `run()` returns early, `stop_reason` is `QUIESCENT` | Every live agent is waiting for a message nobody will send — a finished workflow, or a deadlock. |
 | `stop_reason` is `MAX_TICKS` | The budget ran out while agents were still runnable; raise `max_ticks`. |
 | An agent stopped mid-run and nothing was raised | It raised inside `step()`, so it is `FAILED` and isolated. The exception is in `kernel.errors` and the name in `TickReport.failed`; set `restart_policy = RestartPolicy.ON_FAILURE` to retry it. |
-| `KeyError: "unknown recipient: 'x'; mailboxes: a"` | No agent of that name is registered, or it already reached `DONE`/`FAILED` and its mailbox was reclaimed. The message lists the mailboxes that do exist. |
+| `KeyError: "unknown recipient: 'x'; mailboxes: a"` | No agent of that name is registered, or it already reached `DONE`/`FAILED` and its mailbox was reclaimed. The message lists the mailboxes that do exist. From `ctx.send` it fails the sender at the end of the tick, not at the call. |
+| `StepTimeout` or `MailboxFull` in `kernel.errors` | An agent broke a [resource limit](#resource-limits). |
+| `CheckpointError` when starting a kernel | The store holds another run's checkpoints. Start with `Kernel.resume()` to continue it, or use an empty store. |
+| An agent is `waiting` with an empty mailbox after `request_approval` | It is paused until someone decides; see `kernel.approvals`. |
 | A reply is not in `ctx.inbox` in the same tick | Ticks are barriers: a message sent during a tick is delivered on the next one. |
 | `TypeError: ... defines an async step() but SerialBackend cannot await it` | Run the kernel with `Kernel(backend=AsyncBackend())`. |
 | `IntegrationError: no integration installed named 'http'` | Install the driver on the kernel (`kernel.install(...)`) before the agents run. |
@@ -1236,11 +1497,15 @@ deployment, restarts and secrets. A checklist for running one as a service:
 | `titoos/backends.py` | `SerialBackend`, `ThreadBackend`, `AsyncBackend`. |
 | `titoos/cuda.py` | `CudaBackend`: device placement and the tick barrier on the GPU. |
 | `titoos/persistence.py` | `Snapshot`, the records it serializes, and snapshot signing. |
+| `titoos/checkpoint.py` | `Checkpointer` and the file and SQLite stores. |
+| `titoos/approvals.py` | `Approval`: requests for a person's decision. |
 | `titoos/policy.py` | `AccessPolicy` and `AccessDenied`. |
 | `titoos/audit.py` | `AuditLog`, its sinks and `verify_audit_trail`. |
 | `titoos/metrics.py` | `Metrics`: Prometheus counters, histograms and gauges. |
+| `titoos/usage.py` | `Usage`: model calls, tokens and cost. |
+| `titoos/tracing.py` | `Tracing`: OpenTelemetry spans. |
 | `titoos/integrations/` | HTTP, filesystem, shell, clock, MCP and A2A drivers, and the JSON-RPC plumbing MCP and A2A share. |
-| `titoos/platforms/` | `PlatformAdapter`, the platform registry and `A2AAdapter`. |
+| `titoos/platforms/` | `PlatformAdapter`, the platform registry, and the A2A, LangGraph, OpenAI Agents and CrewAI adapters. |
 | `titoos/gui/` | `KernelGUI`: the browser dashboard, its JSON API, and sign-in (`auth.py`); the demo and its recorded replay (`__main__.py`, `static/replay.js`). |
 | `tests/` | Pytest suite, one module per area. |
 
@@ -1253,6 +1518,7 @@ python -m pytest
 
 Tests marked `gpu` need PyTorch or CuPy and a CUDA GPU, and are skipped
 without them; see [Verified hardware](#verified-hardware) to run them.
+`tests/test_frameworks.py` skips each framework that is not installed.
 
 ## License
 

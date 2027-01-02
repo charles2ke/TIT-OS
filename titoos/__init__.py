@@ -2,7 +2,8 @@
 
 from typing import TYPE_CHECKING, Any
 
-from .agent import Agent, AgentState, Context, FunctionAgent, RestartPolicy
+from .agent import Agent, AgentState, Context, FunctionAgent, RestartPolicy, StepTimeout
+from .approvals import Approval
 from .audit import (
     AuditEvent,
     AuditIntegrityError,
@@ -13,7 +14,14 @@ from .audit import (
     verify_audit_trail,
 )
 from .backends import AsyncBackend, ExecutionBackend, SerialBackend, ThreadBackend
-from .bus import MessageBus
+from .bus import DeadLetter, MailboxFull, MailboxOverflow, MessageBus
+from .checkpoint import (
+    Checkpointer,
+    CheckpointError,
+    CheckpointStore,
+    FileCheckpointStore,
+    SQLiteCheckpointStore,
+)
 from .cuda import CudaBackend, CudaUnavailableError
 from .integrations import (
     A2AIntegration,
@@ -38,6 +46,8 @@ from .message import BROADCAST, Message
 from .metrics import Metrics
 from .persistence import AgentFactory, AgentRecord, Snapshot, SnapshotIntegrityError
 from .policy import AccessDenied, AccessPolicy
+from .tracing import Tracing
+from .usage import Usage
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .platforms import (
@@ -63,6 +73,7 @@ __all__ = [
     "AgentFactory",
     "AgentRecord",
     "AgentState",
+    "Approval",
     "AsyncBackend",
     "AsyncPlatformAgent",
     "AuditEvent",
@@ -72,12 +83,17 @@ __all__ = [
     "BROADCAST",
     "CHILD_FAILED",
     "CallableAdapter",
+    "CheckpointError",
+    "CheckpointStore",
+    "Checkpointer",
     "ClockIntegration",
     "CommandResult",
     "Context",
     "CudaBackend",
     "CudaUnavailableError",
+    "DeadLetter",
     "ExecutionBackend",
+    "FileCheckpointStore",
     "FileSystemIntegration",
     "FunctionAgent",
     "HttpIntegration",
@@ -89,6 +105,8 @@ __all__ = [
     "JsonRpcError",
     "Kernel",
     "LoggingAuditSink",
+    "MailboxFull",
+    "MailboxOverflow",
     "McpIntegration",
     "McpToolResult",
     "Message",
@@ -100,13 +118,17 @@ __all__ = [
     "PlatformError",
     "PlatformTurn",
     "RestartPolicy",
+    "SQLiteCheckpointStore",
     "SerialBackend",
     "ShellIntegration",
     "Snapshot",
     "SnapshotIntegrityError",
+    "StepTimeout",
     "StopReason",
     "ThreadBackend",
     "TickReport",
+    "Tracing",
+    "Usage",
     "verify_audit_trail",
 ]
 

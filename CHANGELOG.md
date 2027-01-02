@@ -46,6 +46,23 @@ version is 0, a minor release may break compatibility, and says so here.
 - `python -m titoos.gui --export DIR` writes a page that replays the demo
   kernel without a server, and a Pages workflow publishes it to
   <https://charles2ke.github.io/TIT-OS/>.
+- Human approval: `ctx.request_approval()` pauses an agent until
+  `kernel.approve()` or `kernel.deny()`, or the dashboard's new Approvals
+  section, decides. Requests survive snapshots, and the approver is audited.
+- Automatic checkpoints: `Kernel(checkpoint=Checkpointer(store))` saves as the
+  kernel runs and `Kernel.resume()` continues after a crash, with
+  `FileCheckpointStore`, `SQLiteCheckpointStore` or your own `CheckpointStore`.
+- Resource limits on `Agent`: `step_timeout`, `max_mailbox` and
+  `mailbox_overflow`. Undeliverable messages are kept in
+  `kernel.dead_letters`, counted and audited.
+- OpenTelemetry tracing: `Kernel(tracing=Tracing())` emits spans for ticks,
+  agent steps and integration calls, without payloads (`otel` extra).
+- Model usage per agent: `ctx.record_usage()`, `kernel.usage` and
+  `titoos_model_*` metrics.
+- `LangGraphAdapter`, `OpenAIAgentsAdapter` and `CrewAIAdapter`, registered as
+  `"langgraph"`, `"openai-agents"` and `"crewai"`, each with an extra.
+- A workflow that publishes GitHub releases to PyPI. It needs a trusted
+  publisher to be configured there first.
 - A `py.typed` marker, project URLs and classifiers, this changelog,
   `SECURITY.md`, and CI.
 
@@ -55,10 +72,15 @@ version is 0, a minor release may break compatibility, and says so here.
   unless it has `tokens`, or `insecure=True` says a proxy in front of it
   authenticates requests. Before, `allowed_hosts=` alone served an
   unauthenticated dashboard to anyone who could reach it.
+- **Breaking:** `ctx.send` to an unknown agent no longer raises `KeyError`
+  inside `step()`. The name is resolved at the end of the tick, and the sender
+  fails there if it is still unknown.
 - The dashboard's `Server` header no longer includes the Python version.
 
 ### Fixed
 
+- `ctx.send` to an agent that another agent spawns in the same tick no longer
+  depends on thread timing.
 - The dashboard answers a deeply nested JSON request body with 400 instead of
   dropping the connection and logging a traceback.
 

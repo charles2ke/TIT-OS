@@ -35,10 +35,12 @@ from types import MappingProxyType, ModuleType
 from typing import (
     Any,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Protocol,
     Sequence,
+    TYPE_CHECKING,
     Union,
     runtime_checkable,
 )
@@ -46,6 +48,10 @@ from typing import (
 from ..agent import Agent, Context
 from ..integrations.base import IntegrationError
 from ..message import Message
+from ..usage import Usage
+
+if TYPE_CHECKING:
+    from ..kernel import Kernel
 
 #: Shared read-only mapping reused by outbound messages without metadata.
 _EMPTY_METADATA: Mapping[str, Any] = MappingProxyType({})
@@ -109,6 +115,7 @@ class PlatformTurn:
     messages: tuple[Message, ...] = ()
     #: Input for the very first turn of a platform nobody has written to yet.
     seed: Any = None
+    _session: dict[str, Any] | None = field(default=None, repr=False, compare=False)
 
     @property
     def payloads(self) -> tuple[Any, ...]:
@@ -225,6 +232,15 @@ class PlatformAdapter:
             return tuple(result)
         return (Outbound(payload=result),)
 
+    def usage(self, result: Any, turn: PlatformTurn) -> Iterable[tuple[str, Usage]]:
+        """What the turn spent, as ``(model, usage)`` pairs, if the platform says.
+
+        Recorded for the kernel agent as by :meth:`Context.record_usage
+        <titoos.agent.Context.record_usage>`. Override it to add costs, which
+        no SDK reports. The default reports nothing.
+        """
+        return ()
+
     # --- execution ---------------------------------------------------------
 
     def invoke(self, request: Any, turn: PlatformTurn) -> Any:
@@ -265,6 +281,25 @@ class PlatformAdapter:
 
     def load_state(self, data: dict[str, Any]) -> None:
         """Restore the state previously returned by :meth:`save_state`."""
+
+    def save_agent_state(self, agent: str) -> dict[str, Any]:
+        """Return state for one kernel agent.
+
+        Adapters with state shared across multiple kernel agents can override
+        this hook to keep each agent's snapshot record scoped to its own data.
+        The default preserves the original adapter-wide snapshot contract.
+        """
+        return self.save_state()
+
+    def load_agent_state(self, agent: str, data: dict[str, Any]) -> None:
+        """Restore one agent's state, defaulting to the adapter-wide contract."""
+        self.load_state(data)
+
+    def _save_instance_state(self, agent: "PlatformAgent") -> dict[str, Any]:
+        return self.save_agent_state(agent.name)
+
+    def _load_instance_state(self, agent: "PlatformAgent", data: dict[str, Any]) -> None:
+        self.load_agent_state(agent.name, data)
 
     def close(self) -> None:
         """Release any resources held, e.g. a session or a subprocess."""
@@ -322,6 +357,21 @@ class PlatformAgent(Agent):
     the sender of the turn.
     """
 
+    @property
+    def _restart_pending(self) -> bool:
+        return getattr(self, "_platform_restart_pending", False)
+
+    @_restart_pending.setter
+    def _restart_pending(self, pending: bool) -> None:
+        if pending and not self._restart_pending:
+            # Keep the original failure tick across retries while a timed-out
+            # step is still running; later failures may not enter step at all.
+            before_context = getattr(self, "_before_context", None)
+            self._pending_failure_tick = (
+                before_context[0].tick if before_context is not None else None
+            )
+        self._platform_restart_pending = pending
+
     def __init__(
         self,
         name: str,
@@ -340,6 +390,7 @@ class PlatformAgent(Agent):
         if max_turns is not None and max_turns < 1:
             raise ValueError("max_turns must be at least 1")
         self.adapter = adapter
+        self._platform_session: dict[str, Any] = {}
         self.seed = seed
         self.reply_to = reply_to
         self.broadcast = broadcast
@@ -347,11 +398,18 @@ class PlatformAgent(Agent):
         #: Completed platform turns, which is what ``max_turns`` counts.
         self.turns = 0
         self._seeded = seed is None
+        #: The state and kernel tick before the last step that actually began.
+        self._before: tuple[int, bool] | None = None
+        self._before_context: tuple[Kernel, int] | None = None
 
     # --- the tick ----------------------------------------------------------
 
     def _begin(self, ctx: Context) -> PlatformTurn | None:
         """The turn to run, or ``None`` when there is nothing to do."""
+        if self._restart_pending and self._pending_failure_tick is None:
+            self._pending_failure_tick = ctx.tick
+        self._before = (self.turns, self._seeded)
+        self._before_context = (ctx.kernel, ctx.tick)
         if not ctx.inbox and self._seeded:
             ctx.wait()
             return None
@@ -361,9 +419,18 @@ class PlatformAgent(Agent):
             tick=ctx.tick,
             messages=tuple(ctx.inbox),
             seed=seed,
+            _session=ctx._platform_session,
         )
 
     def _finish(self, ctx: Context, result: Any, turn: PlatformTurn) -> None:
+        try:
+            for model, usage in self.adapter.usage(result, turn):
+                ctx.kernel._record_usage(self.name, model, usage)
+        except Exception as exc:  # noqa: BLE001 - normalize the SDK's errors
+            raise self._error("usage", exc) from exc
+        with ctx.kernel._lock:
+            if self._platform_session is not turn._session:
+                return
         try:
             replies = self.adapter.from_platform(result, turn)
         except PlatformError:
@@ -372,14 +439,17 @@ class PlatformAgent(Agent):
             raise self._error("from_platform", exc) from exc
         for reply in replies:
             self._dispatch(ctx, reply, turn)
-        self._seeded = True
-        self.turns += 1
-        if self.max_turns is not None and self.turns >= self.max_turns:
-            ctx.exit()
-            return
-        # Nothing more to do until someone writes again; waiting keeps the
-        # kernel from spending a platform call on an empty mailbox next tick.
-        ctx.wait()
+        with ctx.kernel._lock:
+            if self._platform_session is not turn._session:
+                return
+            self._seeded = True
+            self.turns += 1
+            if self.max_turns is not None and self.turns >= self.max_turns:
+                ctx.exit()
+                return
+            # Nothing more to do until someone writes again; waiting keeps the
+            # kernel from spending a platform call on an empty mailbox next tick.
+            ctx.wait()
 
     def _dispatch(self, ctx: Context, reply: Outbound, turn: PlatformTurn) -> None:
         if reply.broadcast or (reply.to is None and self.broadcast):
@@ -411,6 +481,23 @@ class PlatformAgent(Agent):
             platform=self.adapter.name,
             operation=operation,
         )
+
+    def on_restart(self) -> None:
+        # A reply that cannot be delivered fails the step at the tick barrier,
+        # after the turn was counted. A backend can also fail before step()
+        # starts, in which case the previous tick must not be rolled back.
+        before_context = self._before_context
+        if self._before is not None and before_context is not None:
+            kernel, tick = before_context
+            try:
+                registered = kernel.get(self.name) is self
+            except KeyError:
+                registered = False
+            failure_tick = self._pending_failure_tick if self._restart_pending else kernel.tick
+            if registered and failure_tick == tick:
+                self.turns, self._seeded = self._before
+        self._before = None
+        self._before_context = None
 
     def step(self, ctx: Context) -> None:
         turn = self._begin(ctx)
@@ -445,13 +532,15 @@ class PlatformAgent(Agent):
         return {
             "turns": self.turns,
             "seeded": self._seeded,
-            "platform": self.adapter.save_state(),
+            "platform": self.adapter._save_instance_state(self),
         }
 
     def load_state(self, data: dict[str, Any]) -> None:
         self.turns = int(data.get("turns", 0))
         self._seeded = bool(data.get("seeded", self.seed is None))
-        self.adapter.load_state(dict(data.get("platform") or {}))
+        self._before = None
+        self._before_context = None
+        self.adapter._load_instance_state(self, dict(data.get("platform") or {}))
 
 
 class AsyncPlatformAgent(PlatformAgent):
@@ -585,6 +674,9 @@ class PlatformRegistry:
 registry = PlatformRegistry()
 # Built-in adapters, published by import path so registering imports nothing.
 registry.register("a2a", "titoos.platforms.a2a:A2AAdapter")
+registry.register("crewai", "titoos.platforms.crewai:CrewAIAdapter")
+registry.register("langgraph", "titoos.platforms.langgraph:LangGraphAdapter")
+registry.register("openai-agents", "titoos.platforms.openai_agents:OpenAIAgentsAdapter")
 
 
 def register_platform(

@@ -22,6 +22,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 #: Attribute used to memoize an agent's async-ness.
 _ASYNC_CACHE_ATTR = "_titoos_is_async"
+_ABANDONED_TASK_PROGRESS_SECONDS = 0.05
 
 
 class Job(Protocol):
@@ -131,7 +132,10 @@ class AsyncBackend(ExecutionBackend):
 
     Agents may define either ``def step(ctx)`` or ``async def step(ctx)``.
     Synchronous agents run inline on the loop, so a blocking one will stall
-    the tick; use :class:`ThreadBackend` for those.
+    the tick; use :class:`ThreadBackend` for those. One with a
+    :attr:`~titoos.agent.Agent.step_timeout` runs in a thread instead. The
+    timeout of an ``async def`` step only takes effect while it awaits: one
+    that blocks the event loop blocks the timeout too.
     """
 
     supports_async_agents = True
@@ -146,6 +150,7 @@ class AsyncBackend(ExecutionBackend):
 
     def run_tick(self, kernel, agents, inboxes, tick):
         if not agents:
+            self._progress_abandoned(kernel)
             return []
 
         async def gather_all() -> list[bool]:
@@ -166,7 +171,42 @@ class AsyncBackend(ExecutionBackend):
             "loop; await Kernel.run_async() instead"
         )
 
+    def _progress_abandoned(self, kernel) -> None:
+        """Boundedly advance abandoned tasks on this backend's event loop."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        with kernel._lock:
+            pending = [
+                worker
+                for worker, _ in kernel._abandoned_work.values()
+                if isinstance(worker, asyncio.Task)
+                and worker.get_loop() is loop
+                and not worker.done()
+            ]
+        if not pending:
+            return
+
+        async def progress() -> None:
+            await asyncio.wait(pending, timeout=_ABANDONED_TASK_PROGRESS_SECONDS)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            loop.run_until_complete(progress())
+        else:
+            raise RuntimeError(
+                "AsyncBackend.run_tick() cannot be called from a running event "
+                "loop; await Kernel.run_async() instead"
+            )
+
     def shutdown(self, wait: bool = True) -> None:
         loop, self._loop = self._loop, None
         if loop is not None and not loop.is_closed():
+            # Steps that timed out may still be winding down.
+            pending = asyncio.all_tasks(loop)
+            if pending:
+                for task in pending:
+                    task.cancel()
+                loop.run_until_complete(asyncio.wait(pending, timeout=1))
             loop.close()

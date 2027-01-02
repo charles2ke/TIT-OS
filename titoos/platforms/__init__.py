@@ -17,7 +17,9 @@ selectable by name, publishing it with
 :func:`~titoos.platforms.base.register_platform`.
 
 :class:`~titoos.platforms.a2a.A2AAdapter` ships built in, published as
-``"a2a"``: it runs a remote Agent2Agent (A2A) agent as a kernel agent.
+``"a2a"``: it runs a remote Agent2Agent (A2A) agent as a kernel agent. Adapters
+for LangGraph, the OpenAI Agents SDK and CrewAI are published as
+``"langgraph"``, ``"openai-agents"`` and ``"crewai"``.
 """
 
 from .a2a import A2AAdapter

@@ -235,6 +235,10 @@ class CudaBackend(ExecutionBackend):
     library gives each thread its own default stream, so leave that off (for
     CuPy, ``CUPY_CUDA_PER_THREAD_DEFAULT_STREAM``).
 
+    Agents with ``step_timeout`` set are failed without running: a timed-out
+    thread could enqueue GPU work after the tick's device barrier. A step
+    without a timeout, including its device synchronization, can block a tick.
+
     Raises :class:`CudaUnavailableError` if no CUDA device can be used.
     """
 
@@ -384,10 +388,20 @@ class CudaBackend(ExecutionBackend):
     def _run(
         self, kernel: Kernel, agent: Agent, inbox: list[Message], device: int, tick: int
     ) -> bool:
+        def reject_timeout() -> ContextManager[Any]:
+            raise ValueError(
+                f"agent {agent.name!r} has step_timeout set; "
+                "CudaBackend does not support step timeouts"
+            )
+
         outcome: bool | None = None
         try:
+            if agent.step_timeout is not None:
+                reject_timeout()
             with self.driver.use_device(device):
-                outcome = kernel._run_agent(agent, tick, inbox)
+                # If the timeout changes after the check, the kernel's timed
+                # worker must reject it before executing any agent code.
+                outcome = kernel._run_agent(agent, tick, inbox, reject_timeout)
         except Exception as exc:  # noqa: BLE001 - a device that cannot be selected fails the agent, not the OS
             if outcome is False:
                 return False  # the step's own failure is already recorded
